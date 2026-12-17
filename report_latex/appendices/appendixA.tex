@@ -1,0 +1,48 @@
+% ==============================================================================
+% PHỤ LỤC A: MÃ NGUỒN CHƯƠNG TRÌNH VÀ TỔ CHỨC DỰ ÁN
+% ==============================================================================
+
+\chapter{MÃ NGUỒN CHƯƠNG TRÌNH VÀ TỔ CHỨC DỰ ÁN}
+\label{app:sourcecode}
+
+\section{Tổ chức gói mã nguồn, tập dữ liệu và ứng dụng Demo}
+
+Toàn bộ mã nguồn Python, tập dữ liệu huấn luyện/kiểm thử (ABO và Lazada Việt Nam 2024), trọng số mô hình đã huấn luyện (\texttt{.pt}), 9 biểu đồ 300 DPI, ứng dụng Web Demo Gradio và tài liệu báo cáo của \textbf{\groupname} được tổ chức đồng bộ trong thư mục dự án và đóng gói thành hai bản lưu trữ sẵn sàng chia sẻ:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Gói 1 (Gọn nhẹ -- 38,27 MB):} \texttt{\small Nhom14\_Goi1\_GonNhe\_Code\_DuLieu\_BaoCao.zip} gồm mã nguồn, trọng số mô hình, tập cặp dữ liệu, ảnh Lazada VN 2024, ảnh mẫu ABO, kết quả CSV, biểu đồ và báo cáo.
+    \item \textbf{Gói 2 (Đầy đủ kèm cache -- 205,45 MB):} \texttt{\small Nhom14\_Goi2\_DayDu\_Kem\_CacheHuanLuyen.zip} bổ sung toàn bộ vector đặc trưng CLIP đã trích xuất sẵn (\texttt{data/cache/*.npz}) giúp tái lập toàn bộ 8 mô hình trong khoảng 3 phút trên GPU.
+\end{itemize}
+
+\section{Cấu trúc cây thư mục dự án}
+
+\begin{lstlisting}[language={}, caption={Cấu trúc thư mục hoàn chỉnh của dự án NAM-PM (Nhóm 14)}, label={lst:tree}]
+hoc_may_Nhom14/
+|-- src/
+|   |-- __init__.py
+|   |-- config.py               # Paths, SEED=42, training hyperparameters
+|   |-- data_prep.py            # Load ABO, audit missing values, 0% leakage split
+|   |-- noise_engine.py         # 4 e-commerce noise modes & 12 quality cues
+|   |-- feature_extractor.py    # CLIP ViT-B/32 GPU embedding extraction (RTX 4050)
+|   |-- models.py               # Unimodal, NaiveFusion, NAM-PM (QCA-Gate) & NAM-Loss
+|   |-- train_and_eval.py       # Train 8 models, Bootstrap 95% CI, Stress-Tests 0-50%
+|   |-- eval_vn_lazada.py       # Zero-Shot benchmark on 400 Lazada Vietnam 2024 pairs
+|   |-- visualize.py            # Generate 9 publication-grade 300 DPI charts
+|   `-- demo_app.py             # 3-Tab Gradio Web Demo (Shopee/Lazada Vietnam)
+|-- data/
+|   |-- pairs_train.parquet     # 16,000 training pairs (+ Excel-friendly .csv sample)
+|   |-- pairs_val.parquet       # 2,048 validation pairs (item-disjoint)
+|   |-- pairs_test.parquet      # 7,812 test pairs (item-disjoint)
+|   |-- vn_lazada/              # 200 real products & 400 pairs from Lazada VN 2024
+|   |-- test_sample_images/     # 767 real product images for Case Studies & Demo
+|   `-- cache/                  # Cached clean & corrupted CLIP feature matrices
+|-- checkpoints/                # Trained model weights (.pt) & cue_scalers.npz
+|-- results/                    # All CSV/JSON experiment metrics & team feedback
+|-- figures/                    # Architecture diagram & 9 experiment plots (300 DPI)
+|-- report_latex/               # Official ICTU LaTeX report (main.tex & main.pdf)
+|-- report/                     # Word (.docx) report & 5-Stage Progress Review report
+|-- presentation/               # Official ICTU Slides (.pptx) & Defense Q&A script
+|-- generate_report.py          # Automated Word (.docx) & Markdown report builder
+|-- Mo_Demo_Nhom14.bat          # One-click Windows launcher for Gradio Web Demo
+|-- HUONG_DAN_NHOM_14.txt       # Step-by-step guide for Group 14 teammates
+`-- requirements.txt            # Frozen Python dependencies from .venv
+\end{lstlisting}

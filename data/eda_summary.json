@@ -1,0 +1,115 @@
+{
+  "dataset_id": "bpiwowar/abo-matching",
+  "total_listings_train_pool": 16094,
+  "total_listings_test_pool": 3906,
+  "unique_product_types": 222,
+  "top_product_types": [
+    {
+      "product_type": "SPORTING_GOODS",
+      "count": 147
+    },
+    {
+      "product_type": "FINENECKLACEBRACELETANKLET",
+      "count": 147
+    },
+    {
+      "product_type": "EARRING",
+      "count": 147
+    },
+    {
+      "product_type": "JANITORIAL_SUPPLY",
+      "count": 147
+    },
+    {
+      "product_type": "DRINKING_CUP",
+      "count": 147
+    },
+    {
+      "product_type": "OTTOMAN",
+      "count": 147
+    },
+    {
+      "product_type": "FLAT_SHEET",
+      "count": 147
+    },
+    {
+      "product_type": "FINERING",
+      "count": 147
+    },
+    {
+      "product_type": "HEALTH_PERSONAL_CARE",
+      "count": 147
+    },
+    {
+      "product_type": "HERB",
+      "count": 147
+    },
+    {
+      "product_type": "BED",
+      "count": 147
+    },
+    {
+      "product_type": "OFFICE_PRODUCTS",
+      "count": 147
+    }
+  ],
+  "hf_train_audit": {
+    "split_source": "hf_train",
+    "raw_rows": 32188,
+    "valid_rows": 32188,
+    "null_or_empty_left_text": 0,
+    "null_or_empty_right_text": 0,
+    "null_label": 0,
+    "missing_image_pairs": 0,
+    "positive_rate": 0.5,
+    "hardness_counts": {
+      "same_listing": 16094,
+      "random": 8129,
+      "same_type_same_brand": 5534,
+      "same_type": 2431
+    }
+  },
+  "hf_test_audit": {
+    "split_source": "hf_test",
+    "raw_rows": 7812,
+    "valid_rows": 7812,
+    "null_or_empty_left_text": 0,
+    "null_or_empty_right_text": 0,
+    "null_label": 0,
+    "missing_image_pairs": 0,
+    "positive_rate": 0.5,
+    "hardness_counts": {
+      "same_listing": 3906,
+      "random": 1957,
+      "same_type_same_brand": 1318,
+      "same_type": 631
+    }
+  },
+  "raw_overlap_detected_and_removed": 33,
+  "item_overlap_train_val": 0,
+  "item_overlap_train_test": 0,
+  "item_overlap_val_test": 0,
+  "final_splits": {
+    "train_pairs": 16000,
+    "train_pos_rate": 0.5,
+    "train_unique_items": 11291,
+    "val_pairs": 2048,
+    "val_pos_rate": 0.5,
+    "val_unique_items": 2332,
+    "test_pairs": 7812,
+    "test_pos_rate": 0.5,
+    "test_unique_items": 3906,
+    "test_hardness_counts": {
+      "same_listing": 3906,
+      "random": 1957,
+      "same_type_same_brand": 1318,
+      "same_type": 631
+    }
+  },
+  "text_length_stats": {
+    "left_text_mean_words": 16.5461875,
+    "right_text_mean_words": 7.6134375,
+    "test_left_mean_words": 16.467229902713775,
+    "test_right_mean_words": 7.620967741935484
+  }
+}

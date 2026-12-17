@@ -1,0 +1,42 @@
+# Python & Virtual Environments
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Gradio / Temp / IDE
+.gradio/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db
+
+# Large intermediate feature caches (>100MB, auto-regenerated when training)
+data/cache/
+
+# User-specific personal browser clips (auto-created at runtime)
+data/clipped_items/
+
+# Cloned third-party reference tools & temporary test folders
+tools/
+kiem_tra_*/
+
+# Local archive bundles & tutorial videos (kept local only)
+*.zip
+video_huong_dan/
+
+# LaTeX build junk (keep main.pdf & .tex/.bib sources)
+report_latex/*.aux
+report_latex/*.bbl
+report_latex/*.blg
+report_latex/*.lof
+report_latex/*.lot
+report_latex/*.out
+report_latex/*.toc
+report_latex/*.fdb_latexmk
+report_latex/*.fls
+report_latex/*.synctex.gz

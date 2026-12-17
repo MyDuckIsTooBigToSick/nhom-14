@@ -1,0 +1,56 @@
+% ==============================================================================
+% PHỤ LỤC B: HƯỚNG DẪN CÀI ĐẶT, TÁI LẬP THỰC NGHIỆM VÀ VẬN HÀNH DEMO
+% ==============================================================================
+
+\chapter{HƯỚNG DẪN CÀI ĐẶT VÀ VẬN HÀNH}
+\label{app:installation}
+
+\section{Yêu cầu hệ thống}
+
+Để tái lập toàn bộ thí nghiệm hoặc chạy ứng dụng Web Demo Shopee/Lazada, hệ thống cần đáp ứng cấu hình tối thiểu sau:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Hệ điều hành:} Windows 10/11 64-bit, Ubuntu 20.04+ hoặc macOS 12+.
+    \item \textbf{Python:} Phiên bản 3.10 trở lên (nhóm sử dụng Python 3.10.11).
+    \item \textbf{Bộ nhớ RAM:} Tối thiểu 8 GB RAM (khuyến nghị 16 GB).
+    \item \textbf{GPU (Khuyến nghị):} Card NVIDIA hỗ trợ CUDA 12.x ($\ge 6$ GB VRAM) để huấn luyện nhanh; chế độ Demo vẫn chạy ổn định trên CPU.
+\end{itemize}
+
+\section{Cài đặt môi trường ảo Python}
+
+Mở PowerShell tại thư mục gốc dự án và thực thi các lệnh sau để tạo môi trường ảo cô lập và cài đặt toàn bộ thư viện phụ thuộc:
+\begin{lstlisting}[language=bash, caption={Tạo môi trường ảo và cài đặt gói phụ thuộc trên Windows PowerShell}]
+# 1. Initialize isolated virtual environment (.venv)
+python -m venv .venv
+
+# 2. Install CUDA 12.4 PyTorch and all project dependencies
+.\.venv\Scripts\pip.exe install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+.\.venv\Scripts\pip.exe install -r requirements.txt
+\end{lstlisting}
+
+\section{Tái lập toàn bộ 5 bước thực nghiệm}
+
+Toàn bộ kết quả trong \cref{chap:trienkhai} có thể được tái lập hoàn toàn tự động theo trình tự 5 câu lệnh:
+\begin{lstlisting}[language=bash, caption={Chuỗi lệnh tái lập toàn bộ thí nghiệm từ dữ liệu đến biểu đồ}]
+# Step 1: Load ABO, audit 0% item leakage, extract CLIP features on GPU
+.\.venv\Scripts\python.exe -m src.feature_extractor
+
+# Step 2: Train 8 models, run Input Noise (0-50%) & Label Noise (0-30%) Stress-Tests
+.\.venv\Scripts\python.exe -m src.train_and_eval
+
+# Step 3: Load 200 Lazada Vietnam 2024 products and run Zero-Shot benchmark
+.\.venv\Scripts\python.exe -m src.eval_vn_lazada
+
+# Step 4: Generate all 9 publication-grade 300 DPI figures into figures/
+.\.venv\Scripts\python.exe -m src.visualize
+
+# Step 5: Automatically compile Word (.docx) & Markdown reports
+.\.venv\Scripts\python.exe generate_report.py
+\end{lstlisting}
+
+\section{Khởi chạy Web Demo kiểm thử Shopee / Lazada}
+
+Do trọng số đã huấn luyện sẵn được lưu trong \texttt{checkpoints/}, người dùng có thể khởi chạy ngay Web Demo mà không cần huấn luyện lại bằng cách nhấp đúp tệp \texttt{Mo\_Demo\_Nhom14.bat} hoặc chạy lệnh:
+\begin{lstlisting}[language=bash, caption={Khởi chạy Web Demo Gradio hỗ trợ Shopee/Lazada tiếng Việt}]
+.\.venv\Scripts\python.exe -m src.demo_app
+\end{lstlisting}
+Sau vài giây khởi tạo, trình duyệt có thể truy cập địa chỉ cục bộ \url{http://127.0.0.1:7860} hoặc sử dụng liên kết công khai \texttt{https://*.gradio.live} tự động sinh ra để các thành viên cùng kiểm thử và gửi góp ý trực tiếp.

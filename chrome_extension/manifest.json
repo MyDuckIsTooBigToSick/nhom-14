@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "NAM-PM · Bắt sản phẩm Shopee & Lazada",
+  "version": "1.0.0",
+  "description": "Gửi trực tiếp ảnh và tiêu đề sản phẩm từ Shopee, Lazada, Tiki sang NAM-PM Workbench để đối khớp đa phương thức 2 tầng.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "https://*.shopee.vn/*",
+    "https://*.lazada.vn/*",
+    "https://*.tiki.vn/*",
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "action": {
+    "default_title": "NAM-PM · Đối khớp sản phẩm",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

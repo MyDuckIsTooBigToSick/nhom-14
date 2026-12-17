@@ -1,0 +1,26 @@
+% ==============================================================================
+% FRONTMATTER: ABSTRACT.TEX
+% Tóm tắt báo cáo học phần và từ khóa nghiên cứu.
+% ==============================================================================
+
+\chapter*{TÓM TẮT BÁO CÁO}
+\addcontentsline{toc}{chapter}{TÓM TẮT BÁO CÁO}
+
+Bài toán đối khớp sản phẩm (Product Matching) giữ vai trò nền tảng trong các hệ thống thương mại điện tử (TMĐT) hiện đại như Shopee, Lazada và Amazon, phục vụ hợp nhất danh mục hàng hóa, phát hiện tin đăng trùng lặp và so sánh giá tự động. Tuy nhiên, dữ liệu thực tế trên sàn TMĐT chứa nhiều loại nhiễu nghiêm trọng ở cả hình ảnh (banner khuyến mãi, ảnh mờ, che khuất, mất ảnh), văn bản (viết tắt, sai chính tả, nhồi từ khóa SEO, thiếu tiêu đề) lẫn nhiễu nhãn trong tập huấn luyện. Các phương pháp hợp nhất đa phương thức ghép nối tĩnh (Naive Fusion) thường gán trọng số cố định giữa ảnh và văn bản, dẫn đến suy giảm hiệu năng mạnh khi một trong hai phương thức bị suy biến.
+
+Trong báo cáo này, \textbf{\groupname} đề xuất kiến trúc \textbf{NAM-PM (Noise-Adaptive Multimodal Product Matching)} tích hợp ba cơ chế phối hợp: (1) khối trích xuất 12 tín hiệu chất lượng nội tại không cần nhãn và độ nhất quán liên phương thức trong không gian chung CLIP; (2) nhánh cầu nối liên phương thức (\textit{Cross-Modal Bridge}) kết hợp bộ cổng thích nghi \textbf{QCA-Gate} tự động điều tiết trọng số tin cậy $(g_{\text{img}}, g_{\text{txt}})$ theo trạng thái nhiễu của từng cặp tin đăng; và (3) chiến lược huấn luyện chịu nhiễu kết hợp \textit{Noise-Augmented Modality Dropout} với hàm mất mát \textbf{Symmetric Cross-Entropy (SCE) + Warmup Confidence Re-weighting}.
+
+Thực nghiệm toàn diện được tiến hành trên 25.860 cặp sản phẩm thực tế từ bộ dữ liệu \textbf{Amazon Berkeley Objects} (chia tách nghiêm ngặt theo mã sản phẩm với 0\% rò rỉ dữ liệu) và kiểm thử tổng quát hóa Zero-Shot trên 400 cặp sản phẩm tiếng Việt thực tế thu thập từ \textbf{Lazada Việt Nam (2024)}. Kết quả chứng minh:
+\begin{itemize}[leftmargin=1.2cm]
+    \item Trên tập kiểm thử chuẩn ABO (7.812 cặp sạch), \textbf{NAM-PM} đạt \textbf{F1 = 0,9643} (95\% CI $[0{,}9599;\; 0{,}9681]$, \textbf{ROC-AUC = 0,9926}), vượt tất cả các mô hình đơn phương thức và \textit{Naive Fusion} (0,9533).
+    \item Ở mức 50\% nhiễu hỗn hợp đa phương thức, \textbf{NAM-PM} giữ vững \textbf{F1 = 0,9458}, vượt \textit{Naive Fusion} \textbf{+6,23\%} và vượt \textit{Naive Fusion (+NoiseAug)} \textbf{+3,52\%}; đặc biệt khi tiêu đề bị spam SEO, NAM-PM vượt Naive Fusion tới \textbf{+30,02\%} nhờ QCA-Gate tự động dịch chuyển trọng số sang ảnh (71,0\%--91,7\%).
+    \item Khi 30\% nhãn huấn luyện bị đảo ngược, \textbf{NAM-PM (SCE)} duy trì \textbf{F1 = 0,9427} trên tập sạch và \textbf{0,9233} trên tập nhiễu hỗn hợp 30\% (vượt Naive BCE \textbf{+3,47\%}).
+    \item Khi đánh giá Zero-Shot trên \textbf{Lazada Việt Nam 2024} (thông qua bộ mã hóa đa ngôn ngữ tiếng Việt), \textbf{NAM-PM} đạt \textbf{ROC-AUC = 0,9099} và \textbf{F1 = 0,7573} (+7,24\% so với Naive Fusion), tăng lên \textbf{F1 = 0,7727} (+10,72\%) trong kịch bản spam SEO tiếng Việt.
+\end{itemize}
+
+Ngoài báo cáo học thuật, nhóm đã đóng gói hoàn chỉnh ứng dụng \textbf{Web Demo Gradio} hỗ trợ tiếng Việt cho phép kiểm thử trực tiếp cặp sản phẩm Shopee/Lazada và trực quan hóa trọng số cổng thích nghi thời gian thực.
+
+\vspace{0.6cm}
+\noindent\textbf{Từ khóa:} Đối khớp sản phẩm, Học đa phương thức, Thích nghi với nhiễu dữ liệu, Thương mại điện tử, CLIP, Hợp nhất có cổng (QCA-Gate), Symmetric Cross-Entropy, Shopee/Lazada.
+
+\clearpage

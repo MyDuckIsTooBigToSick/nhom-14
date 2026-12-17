@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NAM-PM Clipper</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+          <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="#ededed" stroke-width="1.4"/>
+          <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="#e25822" stroke-width="1.4"/>
+          <path d="M7 4.5H10.5C11.05 4.5 11.5 4.95 11.5 5.5V9" stroke="#a4a4ab" stroke-width="1.3" stroke-linecap="round"/>
+        </svg>
+      </div>
+      <div>
+        <div class="brand-name">NAM-PM Clipper</div>
+        <div class="brand-sub" id="server-status">Đang kiểm tra máy chủ...</div>
+      </div>
+    </div>
+    <button type="button" class="btn-link" id="open-workbench-btn">Mở Workbench</button>
+  </header>
+
+  <main class="body">
+    <!-- Live Search-Page Scanner Card (appears on Shopee/Lazada/Tiki search results!) -->
+    <section id="batch-card" class="batch-card hidden" aria-label="Quét trực tiếp trang tìm kiếm">
+      <div class="batch-head">
+        <span class="batch-title" id="batch-title">Trang tìm kiếm trên sàn</span>
+        <span class="tag mono" id="batch-count">0 shop</span>
+      </div>
+      <div id="active-target-box" class="target-mini hidden">
+        <span class="field-label">Mẫu đang đối chiếu:</span>
+        <div class="target-mini-title" id="active-target-title"></div>
+      </div>
+      <div class="actions">
+        <button type="button" class="btn btn-primary" id="btn-scan-page">Quét & xếp hạng shop trang này</button>
+        <button type="button" class="btn btn-secondary" id="btn-batch-ingest">Chỉ nạp tất cả vào kho cục bộ</button>
+      </div>
+    </section>
+
+    <!-- Single Product Preview Card -->
+    <div id="single-card" class="preview-card">
+      <img id="prod-img" class="prod-img" alt="Ảnh sản phẩm đọc từ tab hiện tại">
+      <div class="prod-meta">
+        <div class="meta-row">
+          <span class="tag" id="prod-source">Trình duyệt</span>
+          <span class="price mono" id="prod-price"></span>
+        </div>
+        <label class="field-label" for="prod-title">Tiêu đề sản phẩm</label>
+        <textarea id="prod-title" class="textarea" rows="3" placeholder="Đang đọc tiêu đề từ trang..."></textarea>
+        <label class="field-label" for="prod-variant">Phân loại đang chọn (để trống nếu muốn khớp mọi Loại)</label>
+        <input type="text" id="prod-variant" class="input" placeholder="Tự đọc từ nút Loại đang tích...">
+        <div id="variants-found-note" class="variants-note hidden"></div>
+      </div>
+    </div>
+
+    <div id="single-actions" class="actions">
+      <button type="button" class="btn btn-primary" id="btn-search">Lưu & đối khớp trong kho (1.490+ SP)</button>
+      <div class="actions-pair">
+        <button type="button" class="btn btn-secondary" id="btn-slot-a">Đặt vào ô A</button>
+        <button type="button" class="btn btn-secondary" id="btn-slot-b">Đặt vào ô B</button>
+      </div>
+      <button type="button" class="btn btn-secondary" id="btn-open-cluster">Mở gom cụm toàn bộ tin đã bắt</button>
+    </div>
+
+    <div id="status-box" class="status-box hidden" role="status" aria-live="polite"></div>
+
+    <section id="matches-box" class="matches-box hidden" aria-label="Kết quả khớp nhanh">
+      <div class="matches-head">
+        <span>Top 3 ứng viên (NAM-PM)</span>
+        <button type="button" class="btn-link" id="open-detail-btn">Xem đầy đủ</button>
+      </div>
+      <div id="matches-list" class="matches-list"></div>
+    </section>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

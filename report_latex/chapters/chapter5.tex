@@ -1,0 +1,51 @@
+% ==============================================================================
+% CHƯƠNG 5: ĐÁNH GIÁ VÀ KẾT LUẬN
+% ==============================================================================
+
+\chapter{ĐÁNH GIÁ VÀ KẾT LUẬN}
+\label{chap:ketluan}
+
+\section{Các kết quả đạt được}
+\label{sec:ketqua_datduoc}
+
+Sau quá trình nghiên cứu lý thuyết, thiết kế kiến trúc, triển khai thực nghiệm và đóng gói sản phẩm cho đề tài \textbf{``\reporttitle''}, Nhóm 14 đã hoàn thành toàn bộ các mục tiêu đề ra:
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Chuẩn hóa quy trình dữ liệu và bộ mô phỏng nhiễu TMĐT:} Đã kiểm toán và loại bỏ 33 mã sản phẩm trùng lặp giữa tập train/test gốc của bộ Amazon Berkeley Objects, xây dựng 25.860 cặp phân tách hoàn toàn không rò rỉ dữ liệu cùng 400 cặp sản phẩm thực tế từ Lazada Việt Nam 2024; đồng thời phát triển mô-đun mô phỏng 4 dạng nhiễu TMĐT tác động trực tiếp lên ảnh pixel, văn bản tiếng Anh/Việt và nhãn huấn luyện.
+    \item \textbf{Đề xuất thành công kiến trúc thích nghi nhiễu NAM-PM:} Kết hợp 12 tín hiệu chất lượng nội tại không cần nhãn, nhánh cầu nối liên phương thức (\textit{Cross-Modal Bridge}), bộ cổng thích nghi \textbf{QCA-Gate} và hàm mất mát \textbf{NAM-Loss} (SCE + Warmup Confidence Re-weighting).
+    \item \textbf{Chứng minh thực nghiệm vượt trội và minh bạch:} Trên tập chuẩn ABO, NAM-PM đạt \textbf{F1 = 0,9643} (ROC-AUC = 0,9926); duy trì \textbf{F1 = 0,9458} dưới 50\% nhiễu hỗn hợp (+6,23\% so với Naive Fusion, +3,52\% so với Naive Fusion + NoiseAug); tăng tới \textbf{+30,02\% F1} khi tiêu đề bị spam SEO; duy trì \textbf{F1 = 0,9233} khi đồng thời chịu 30\% nhiễu nhãn huấn luyện và 30\% nhiễu đầu vào.
+    \item \textbf{Khẳng định khả năng tổng quát hóa sang sàn TMĐT Việt Nam:} Đánh giá Zero-Shot trên 200 sản phẩm thực tế Lazada Việt Nam 2024 cho thấy NAM-PM đạt \textbf{ROC-AUC = 0,89--0,95} (vượt xa sự sụp đổ 0,42--0,49 của Naive Fusion) và giữ nguyên cơ chế tự điều tiết trọng số QCA-Gate chính xác.
+    \item \textbf{Đóng gói hoàn chỉnh sản phẩm ứng dụng:} Xây dựng thành công ứng dụng Web Demo Gradio 3 tab hỗ trợ trực tiếp tiếng Việt cho Shopee/Lazada kèm kịch bản khởi chạy một chạm (\texttt{Mo\_Demo\_Nhom14.bat}) và bộ mã nguồn mở tái lập hoàn toàn.
+\end{enumerate}
+
+\section{Đánh giá ưu điểm và hạn chế}
+\label{sec:uunhuocdiem}
+
+\subsection{Ưu điểm nổi bật}
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Tính thích nghi và khả năng giải thích cao:} Trọng số cổng $(g_{\text{img}}, g_{\text{txt}})$ phản ánh trực quan mức độ tin cậy từng kênh trên từng cặp tin đăng, giúp kỹ sư vận hành dễ dàng kiểm tra lý do ra quyết định thay vì mô hình hộp đen.
+    \item \textbf{Gọn nhẹ và tốc độ cao:} Phần mạng đối khớp và cổng thích nghi chỉ gồm $\approx 1{,}13$ triệu tham số với độ trễ suy luận $0{,}007\text{ ms}$/cặp trên vector đặc trưng, phù hợp triển khai ở giai đoạn xếp hạng lại (\textit{re-ranking}) quy mô lớn.
+    \item \textbf{Chống chịu đồng thời cả nhiễu đầu vào lẫn nhiễu nhãn:} Khắc phục đồng thời hai nguồn suy biến phổ biến nhất của hệ thống TMĐT thực tế.
+\end{itemize}
+
+\subsection{Hạn chế còn tồn tại}
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Trường hợp biến thể đóng gói/số lượng (Pack-of-$N$):} Như đã phân tích tại Tình huống 4 (\cref{fig:case_studies}), hai tin đăng có hình ảnh bao bì giống nhau nhưng khác số lượng gói (combo 3 chai so với 1 chai lẻ) vẫn dễ bị nhầm do bộ trích xuất CLIP tổng quát chưa tập trung mạnh vào chữ số định lượng nhỏ trên nhãn chai.
+    \item \textbf{Nhiễu đồng thời cả hai phương thức:} Khi cả hình ảnh lẫn tiêu đề của cùng một tin đăng đều bị mất hoặc phá hủy hoàn toàn cùng lúc, thông tin đầu vào bị thiếu hụt nghiêm trọng khiến mọi mô hình 2 kênh bị giới hạn trần hiệu năng.
+    \item \textbf{Độ lệch ngưỡng khi chuyển miền Zero-Shot sang tiếng Việt:} Dù ROC-AUC trên Lazada Việt Nam đạt trên 0,90, ngưỡng phân lớp tối ưu từ tập tiếng Anh chưa tối ưu tuyệt đối cho tiếng Việt nếu không có bước hiệu chỉnh ngưỡng trên một tập nhỏ dữ liệu Việt.
+\end{itemize}
+
+\section{Hướng phát triển trong tương lai}
+\label{sec:huongphattrien}
+
+Dựa trên các phát hiện thực nghiệm và hạn chế nêu trên, nhóm đề xuất bốn hướng mở rộng có giá trị thực tiễn cao:
+\begin{enumerate}[label=\alph*)]
+    \item \textbf{Tinh chỉnh chuyên miền TMĐT Việt Nam (Domain Fine-tuning / LoRA):} Thu thập thêm 5.000--10.000 cặp sản phẩm đa sàn Shopee--Lazada--Tiki và tinh chỉnh nhẹ bằng kỹ thuật thích nghi hạng thấp LoRA \cite{hu2022lora} kết hợp bộ mã hóa đa ngôn ngữ thế hệ mới để nâng F1 tiếng Việt lên trên 0,92.
+    \item \textbf{Tích hợp phương thức thứ ba (Thuộc tính có cấu trúc \& OCR):} Bổ sung nhánh trích xuất chữ trên bao bì (OCR) và thuộc tính bảng (giá bán, dung tích, số lượng đóng gói, mã vạch GTIN/SKU) nhằm giải quyết triệt để lỗi nhầm lẫn biến thể combo/dung lượng.
+    \item \textbf{Ước lượng bất định toàn phần (Evidential / Conformal Prediction):} Mở rộng cơ chế hợp nhất chứng cứ động \cite{han2023tmc} kết hợp dự báo bảo giác (\textit{Conformal Prediction}) \cite{angelopoulos2023conformal} để định lượng khoảng bất định có bảo chứng thống kê và tự động đẩy các cặp nằm trong vùng nghi ngờ sang kiểm duyệt viên hoặc mô hình ngôn ngữ thị giác lớn (VLM).
+    \item \textbf{Triển khai dịch vụ sản phẩm hóa:} Đóng gói mô hình qua ONNX Runtime / FastAPI kết hợp thư viện tìm kiếm tương đồng vector quy mô lớn FAISS \cite{johnson2021faiss} thành quy trình hai tầng: truy hồi ứng viên nhanh (Recall) và đối khớp thích nghi nhiễu NAM-PM (Precision).
+\end{enumerate}
+
+\section{Lời kết}
+\label{sec:loiket}
+
+Thực hiện đề tài trong khuôn khổ học phần \textbf{\course} tại \faculty, \university\ đã giúp Nhóm 14 không chỉ nắm vững kiến thức toán học và kỹ thuật học máy đa phương thức mà còn rèn luyện tư duy thực nghiệm khoa học nghiêm túc -- từ khâu kiểm toán chống rò rỉ dữ liệu, thiết kế đối chứng công bằng, phân tích sai số trung thực cho tới đóng gói sản phẩm ứng dụng thực tiễn cho sàn thương mại điện tử Việt Nam.

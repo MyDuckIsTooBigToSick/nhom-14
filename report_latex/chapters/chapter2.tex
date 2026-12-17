@@ -1,0 +1,78 @@
+% ==============================================================================
+% CHƯƠNG 2: CƠ SỞ LÝ THUYẾT VÀ CÔNG NGHỆ
+% ==============================================================================
+
+\chapter{CƠ SỞ LÝ THUYẾT VÀ CÔNG NGHỆ}
+\label{chap:cossolythuyet}
+
+\section{Hình thức hóa bài toán đối khớp sản phẩm đa phương thức}
+\label{sec:formulation}
+
+Cho tập các tin đăng sản phẩm trên sàn thương mại điện tử $\mathcal{P}$, trong đó mỗi tin đăng $p_k = (I_k, T_k)$ bao gồm một hình ảnh sản phẩm $I_k \in \R^{H \times W \times 3}$ và một chuỗi văn bản mô tả hoặc tiêu đề $T_k$. Kế thừa khung hình thức hóa bài toán đối khớp thực thể \cite{mudgal2018deep,li2020ditto} và hệ phân loại học máy đa phương thức của Baltru\v{s}aitis và cộng sự \cite{baltrusaitis2019multimodal}, bài toán đối khớp sản phẩm đa phương thức (Multimodal Product Matching) yêu cầu xây dựng một hàm phân loại tham số hóa $f_{\vect{\Theta}}$ ánh xạ một cặp tin đăng $(p_1, p_2)$ sang xác suất $\hat{y} \in [0, 1]$ biểu thị khả năng hai tin đăng cùng chỉ một thực thể sản phẩm vật lý:
+\begin{equation}
+    \hat{y} = P(y = 1 \mid I_1, T_1, I_2, T_2; \vect{\Theta}) = \sigma\big(f_{\vect{\Theta}}(I_1, T_1, I_2, T_2)\big)
+    \label{eq:pm_formulation}
+\end{equation}
+trong đó $\sigma(z) = (1 + e^{-z})^{-1}$ là hàm Sigmoid và $y \in \{0, 1\}$ là nhãn thực ($y = 1$: cùng sản phẩm; $y = 0$: khác sản phẩm).
+
+Trong kịch bản thực tế có nhiễu dữ liệu, dữ liệu quan sát được $(\tilde{I}_k, \tilde{T}_k)$ và nhãn huấn luyện $\tilde{y}$ chịu tác động của các toán tử nhiễu $\mathcal{N}_I, \mathcal{N}_T, \mathcal{N}_y$:
+\begin{equation}
+    \tilde{I}_k = \mathcal{N}_I(I_k), \qquad \tilde{T}_k = \mathcal{N}_T(T_k), \qquad \tilde{y} = \mathcal{N}_y(y)
+    \label{eq:noise_operators}
+\end{equation}
+Mục tiêu của mô hình thích nghi với nhiễu là duy trì hiệu năng phân lớp ổn định ngay cả khi cường độ suy biến của $\mathcal{N}_I, \mathcal{N}_T, \mathcal{N}_y$ tăng cao.
+
+\section{Biểu diễn ảnh--ngôn ngữ với CLIP và mở rộng đa ngôn ngữ}
+\label{sec:clip_theory}
+
+Mô hình \textbf{CLIP (Contrastive Language-Image Pre-training)} \cite{radford2021clip} xây dựng hai bộ mã hóa song song dựa trên kiến trúc Transformer \cite{vaswani2017attention}: một bộ mã hóa thị giác $\Phi_I$ kế thừa kiến trúc Vision Transformer (ViT-B/32) \cite{dosovitskiy2021vit} và một bộ mã hóa văn bản $\Phi_T$. Cả hai được huấn luyện đồng thời bằng mất mát tương phản đối xứng trên 400 triệu cặp ảnh--chú thích nhằm tối đa hóa độ tương đồng cosine của các cặp khớp và đẩy xa các cặp không khớp trong cùng một không gian biểu diễn chuẩn hóa $\R^d$ ($d = 512$) -- tương tự định hướng tiền huấn luyện liên phương thức cho bài toán truy hồi sản phẩm TMĐT quy mô lớn như Product1M \cite{zhan2021product1m}:
+\begin{equation}
+    \vect{e}_{I_k} = \frac{\Phi_I(I_k)}{\|\Phi_I(I_k)\|_2} \in \R^{512}, \qquad
+    \vect{e}_{T_k} = \frac{\Phi_T(T_k)}{\|\Phi_T(T_k)\|_2} \in \R^{512}
+    \label{eq:clip_embed}
+\end{equation}
+
+Ưu điểm mang tính quyết định của CLIP đối với bài toán đối khớp chịu nhiễu là ảnh và văn bản nằm trong \textbf{cùng một không gian ngữ nghĩa chuẩn hóa}. Nhờ đó, ngoài độ tương đồng cùng kênh $s_{I,12} = \vect{e}_{I_1}^\top \vect{e}_{I_2}$ và $s_{T,12} = \vect{e}_{T_1}^\top \vect{e}_{T_2}$, hệ thống còn tính trực tiếp được \textbf{độ nhất quán nội tại ảnh--chữ} $s_{IT,k} = \vect{e}_{I_k}^\top \vect{e}_{T_k}$ để phát hiện tin đăng có kênh bị nhiễu, cũng như \textbf{độ tương đồng chéo} $s_{c12} = \vect{e}_{I_1}^\top \vect{e}_{T_2}$ và $s_{c21} = \vect{e}_{T_1}^\top \vect{e}_{I_2}$ giúp đối chiếu xuyên phương thức khi một kênh bị thiếu.
+
+Để hỗ trợ trực tiếp tiêu đề tiếng Việt trên các sàn Shopee và Lazada Việt Nam, nhóm kết hợp kỹ thuật chưng cất tri thức đa ngôn ngữ (Multilingual Knowledge Distillation) của Reimers và Gurevych \cite{reimers2020multilingual} thông qua mô hình \texttt{clip-ViT-B-32-multilingual-v1}. Bộ mã hóa văn bản đa ngôn ngữ $\Phi_T^{\text{multi}}$ được huấn luyện sao cho vector đầu ra của câu tiếng Việt xấp xỉ đúng vector của câu tiếng Anh tương đương trong không gian gốc của CLIP ViT-B/32, cho phép mô hình đã huấn luyện chuyển giao Zero-Shot sang dữ liệu tiếng Việt mà không cần thay đổi cấu trúc nhánh ảnh.
+
+\section{Hợp nhất đa phương thức có cổng và độ tin cậy động}
+\label{sec:gated_fusion}
+
+Trong các hệ thống đa phương thức đơn giản, biểu diễn kết hợp thường được tạo bằng phép nối sớm tĩnh (\textit{Early Concatenation}) \cite{baltrusaitis2019multimodal} $\vect{h}_{\text{naive}} = [\vect{u}_I;\; \vect{u}_T]$ rồi đưa qua mạng MLP. Cách tiếp cận này gán trọng số cố định cho cả hai nguồn tín hiệu; nghiên cứu của Ma và cộng sự \cite{ma2022multimodal} chỉ ra rằng ngay cả các kiến trúc đa phương thức hiện đại vẫn suy giảm nghiêm trọng khi một phương thức bị thiếu hoặc nhiễu nặng, chẳng hạn khi $\vect{u}_I$ bị phá hủy bởi banner khuyến mãi hoặc $\vect{u}_T$ chứa đầy từ khóa spam SEO.
+
+Khắc phục hạn chế này, Arevalo và cộng sự \cite{arevalo2020gmu} đề xuất mạng đa phương thức có cổng (\textit{Gated Multimodal Unit -- GMU}), Han và cộng sự \cite{han2023tmc} phát triển cơ chế hợp nhất đa góc nhìn dựa trên độ tin cậy động (\textit{Trusted Multi-View Classification}), trong khi Neverova và cộng sự \cite{neverova2016moddrop} chứng minh kỹ thuật loại bỏ phương thức ngẫu nhiên (\textit{ModDrop}) giúp mạng duy trì dự đoán khi một kênh bị suy biến. Kế thừa các hướng tiếp cận này, một cơ chế cổng thích nghi sẽ học một ánh xạ trọng số $\vect{g} = (g_{\text{img}}, g_{\text{txt}}) \in \Delta^1$ thỏa $g_{\text{img}} + g_{\text{txt}} = 1$ phụ thuộc vào từng mẫu đầu vào:
+\begin{equation}
+    \vect{h}_{\text{fused}} = g_{\text{img}} \cdot \vect{h}_I + g_{\text{txt}} \cdot \vect{h}_T
+    \label{eq:gated_basic}
+\end{equation}
+Trong nghiên cứu này, nhóm mở rộng ý tưởng ở \cref{eq:gated_basic} bằng cách cấp thêm \textbf{tín hiệu chất lượng nội tại không nhãn} và \textbf{độ nhất quán liên phương thức CLIP} vào mạng cổng, hình thành bộ cổng \textbf{QCA-Gate} trình bày chi tiết tại \cref{chap:thietke}.
+
+\section{Học máy bền vững với nhiễu nhãn}
+\label{sec:label_noise_theory}
+
+Hàm mất mát chuẩn cho phân loại nhị phân là Binary Cross-Entropy (BCE):
+\begin{equation}
+    \mathcal{L}_{\text{BCE}}(p, y) = -\big[y \log(p) + (1 - y)\log(1 - p)\big]
+    \label{eq:bce}
+\end{equation}
+Khi tập huấn luyện chứa nhãn sai ($\tilde{y} = 1 - y$), đại lượng $-\log(p)$ tiến ra $+\infty$ khi $p \to 0$, sinh ra gradient rất lớn ép mạng học sâu ghi nhớ cả các cặp gán nhãn sai \cite{arpit2017closer,wang2019sce,song2023learning}. Wang và cộng sự \cite{wang2019sce} đề xuất \textbf{Symmetric Cross-Entropy (SCE)} kết hợp thêm thành phần Reverse Cross-Entropy (RCE) bị chặn:
+\begin{equation}
+    \mathcal{L}_{\text{RCE}}(p, y) = -\big[p \log(\tilde{y}_{\epsilon}) + (1 - p)\log(1 - \tilde{y}_{\epsilon})\big]
+    \label{eq:rce}
+\end{equation}
+trong đó $\tilde{y}_{\epsilon} = \text{clip}(y, \epsilon, 1 - \epsilon)$ nhằm tránh $\log(0)$. Vì $p \in [0, 1]$ nên $\mathcal{L}_{\text{RCE}}$ có cận trên hữu hạn, giúp hạn chế tác động cực đoan của các mẫu nhãn sai.
+
+Song song đó, các nghiên cứu về động lực học của mạng sâu \cite{arpit2017closer,liu2020early} cùng nguyên lý \textbf{Small-Loss Selection} (Co-teaching \cite{han2018coteaching}) chỉ ra rằng mạng nơ-ron sâu có xu hướng học các quy luật sạch ở các epoch đầu tiên (\textit{early-learning phase}) trước khi bắt đầu ghi nhớ nhiễu nhãn. Do vậy, sau giai đoạn khởi động (\textit{warmup}), các mẫu có mất mát vượt xa trung vị của mini-batch có xác suất cao là nhãn nhiễu và cần được hạ trọng số động trong hàm mục tiêu \cite{han2018coteaching,song2023learning}.
+
+\section{Các công nghệ và thư viện triển khai}
+\label{sec:congnghe}
+
+Toàn bộ hệ thống nghiên cứu và ứng dụng minh họa được xây dựng trên hệ sinh thái Python 3.10 với các thư viện khoa học chuẩn mực:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{PyTorch 2.6 (CUDA 12.4):} Framework học sâu phục vụ thiết kế kiến trúc NAM-PM, tự động tính đạo hàm và tăng tốc huấn luyện trên GPU NVIDIA RTX 4050 \cite{paszke2019pytorch}.
+    \item \textbf{Hugging Face (Transformers, Datasets, Sentence-Transformers):} Tải chuẩn hóa tập dữ liệu ABO và Lazada Việt Nam, nạp mô hình tiền huấn luyện {\small\texttt{clip-vit-base-patch32}} và bản đa ngôn ngữ {\small\texttt{clip-ViT-B-32-multilingual-v1}} thông qua thư viện Transformers \cite{wolf2020transformers}.
+    \item \textbf{Scikit-learn, NumPy, Pandas, SciPy, Pillow:} Xây dựng baseline cổ điển TF-IDF \cite{salton1988tfidf} + Logistic Regression bằng Scikit-learn \cite{pedregosa2011scikit}, chuẩn hóa đặc trưng, tính khoảng tin cậy Bootstrap 95\% \cite{efron1993bootstrap}, xử lý ảnh và tiêm nhiễu pixel.
+    \item \textbf{Matplotlib \& Seaborn:} Tạo hệ thống biểu đồ phân tích chất lượng xuất bản 300 DPI.
+    \item \textbf{Gradio:} Đóng gói ứng dụng Web Demo tương tác hỗ trợ kiểm thử trực tiếp sản phẩm Shopee/Lazada và thu thập góp ý nhóm.
+\end{itemize}

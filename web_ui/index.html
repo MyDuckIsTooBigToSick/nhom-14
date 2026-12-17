@@ -1,0 +1,751 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NAM-PM Workbench · Đối khớp sản phẩm đa phương thức</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3.5' fill='%2319191b'/%3E%3Crect x='2.5' y='2.5' width='4.5' height='4.5' rx='1' fill='none' stroke='%23ededed' stroke-width='1.4'/%3E%3Crect x='9' y='9' width='4.5' height='4.5' rx='1' fill='none' stroke='%23e25822' stroke-width='1.4'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+            <rect x="2" y="2" width="5" height="5" rx="1.2" stroke="#ededed" stroke-width="1.4"/>
+            <rect x="9" y="9" width="5" height="5" rx="1.2" stroke="#e25822" stroke-width="1.4"/>
+            <path d="M7 4.5H10.5C11.05 4.5 11.5 4.95 11.5 5.5V9" stroke="#a4a4ab" stroke-width="1.3" stroke-linecap="round"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">NAM-PM Workbench</div>
+          <div class="brand-sub">Nhóm 14 · ICTU</div>
+        </div>
+      </div>
+
+      <nav class="nav-group" aria-label="Điều hướng chính">
+        <div class="nav-caption">Chức năng</div>
+
+        <button type="button" class="nav-item" data-view="search" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/>
+              <path d="m21 21-4.3-4.3"/>
+            </svg>
+          </span>
+          <span>Quét kho 1 sản phẩm</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="cluster">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 2 7 12 12 22 7 12 2"/>
+              <polyline points="2 17 12 22 22 17"/>
+              <polyline points="2 12 12 17 22 12"/>
+            </svg>
+          </span>
+          <span>Gom cụm & CSV</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="compare">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="4" width="7" height="16" rx="1.5"/>
+              <rect x="14" y="4" width="7" height="16" rx="1.5"/>
+            </svg>
+          </span>
+          <span>So sánh cặp 1-vs-1</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="catalog">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="7" height="7" rx="1"/>
+              <rect x="14" y="3" width="7" height="7" rx="1"/>
+              <rect x="3" y="14" width="7" height="7" rx="1"/>
+              <rect x="14" y="14" width="7" height="7" rx="1"/>
+            </svg>
+          </span>
+          <span>Kho Lazada VN</span>
+          <span class="nav-badge" id="nav-catalog-count">1489</span>
+        </button>
+
+        <button type="button" class="nav-item" data-view="clips">
+          <span class="nav-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
+              <path d="M18.375 2.625a2.12 2.12 0 1 1 3 3L12 15l-4 1 1-4Z"/>
+            </svg>
+          </span>
+          <span>Tiện ích trình duyệt</span>
+          <span class="nav-badge" id="nav-clips-count">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="engine-card">
+          <div class="engine-row">
+            <span class="status-inline">
+              <span class="status-dot" id="engine-dot" aria-hidden="true"></span>
+              <span id="engine-status-text">Đang kết nối</span>
+            </span>
+            <span class="mono" id="engine-device">...</span>
+          </div>
+          <div class="engine-row">
+            <span>Bộ mã hóa</span>
+            <span class="mono" id="engine-encoder">CLIP ViT-B/32</span>
+          </div>
+          <div class="engine-row">
+            <span>Ngưỡng NAM-PM</span>
+            <span class="mono" id="engine-threshold">...</span>
+          </div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm btn-full" id="open-ext-guide-btn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+          <span>Cài tiện ích Shopee/Lazada</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Stage -->
+    <div class="main-stage">
+      <header class="topbar">
+        <div class="topbar-titles">
+          <h1 class="page-title" id="page-title">Quét kho 1 sản phẩm</h1>
+          <p class="page-subtitle" id="page-subtitle">Đưa vào 1 sản phẩm để truy xuất tầng 1 bằng CLIP và xếp hạng tầng 2 qua cổng QCA-Gate</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="panel-meta">Dán ảnh nhanh <kbd>Ctrl+V</kbd></span>
+          <button type="button" class="btn btn-ghost btn-sm" id="topbar-clips-btn">
+            <span>Hộp thư tiện ích</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="workspace">
+        <!-- VIEW 1: TWO-STAGE 1-PRODUCT SEARCH -->
+        <section class="view-panel active" id="view-search" aria-label="Quét kho 1 sản phẩm">
+          <div class="search-layout">
+            <!-- Left Input Workbench -->
+            <div class="panel panel-sticky">
+              <div class="panel-header">
+                <h2 class="panel-title">Sản phẩm cần tìm</h2>
+                <span class="panel-meta" id="search-source-badge">Tự chọn hoặc dán ảnh</span>
+              </div>
+
+              <div class="form-stack">
+                <div class="field">
+                  <span class="field-label">
+                    <span>Ảnh sản phẩm</span>
+                    <span class="panel-meta">Nhấn chọn, kéo thả hoặc Ctrl+V</span>
+                  </span>
+                  <div class="dropzone" id="search-dropzone" tabindex="0" role="button" aria-label="Tải lên hoặc dán ảnh sản phẩm cần tìm">
+                    <input type="file" id="search-file-input" accept="image/*" class="sr-only">
+                    <div class="dropzone-empty" id="search-dropzone-empty">
+                      <div class="dropzone-icon" aria-hidden="true">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                          <rect x="3" y="3" width="18" height="18" rx="2"/>
+                          <circle cx="9" cy="9" r="2"/>
+                          <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>
+                        </svg>
+                      </div>
+                      <span>Chọn ảnh hoặc nhấn Ctrl+V để dán</span>
+                      <span class="dropzone-hint">Hoặc chọn nhanh 1 sản phẩm thật Lazada VN ở bên dưới</span>
+                    </div>
+                    <img id="search-preview-img" class="dropzone-img hidden" alt="Ảnh sản phẩm đầu vào">
+                    <div class="dropzone-bar hidden" id="search-dropzone-bar">
+                      <button type="button" class="icon-btn" id="search-clear-img" title="Xóa ảnh" aria-label="Xóa ảnh">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label class="field-label" for="search-title-input">
+                    <span>Tiêu đề sản phẩm</span>
+                    <span class="panel-meta">Tiếng Việt hoặc tiếng Anh</span>
+                  </label>
+                  <textarea id="search-title-input" class="textarea" placeholder="Nhập tiêu đề từ Shopee, Lazada hoặc chọn mẫu thử bên dưới..."></textarea>
+                </div>
+
+                <div class="field">
+                  <span class="field-label">
+                    <span>Mẫu thử góc chụp khác (Lazada VN)</span>
+                  </span>
+                  <div class="pill-row" id="search-preset-pills"></div>
+                </div>
+
+                <div class="noise-row">
+                  <div class="field">
+                    <label class="field-label" for="search-img-noise">Nhiễu ảnh đầu vào</label>
+                    <select id="search-img-noise" class="select">
+                      <option value="clean">Sạch</option>
+                      <option value="banner">Banner sale</option>
+                      <option value="blur">Mờ nhòe</option>
+                      <option value="crop">Cắt lệch</option>
+                      <option value="missing">Thiếu ảnh</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="search-txt-noise">Nhiễu tiêu đề</label>
+                    <select id="search-txt-noise" class="select">
+                      <option value="clean">Sạch</option>
+                      <option value="spam">Spam Shopee</option>
+                      <option value="truncate">Cắt ngắn</option>
+                      <option value="missing">Thiếu chữ</option>
+                    </select>
+                  </div>
+                </div>
+
+                <button type="button" class="btn btn-primary btn-full" id="run-search-btn">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                  </svg>
+                  <span>Quét kho 2 tầng</span>
+                </button>
+              </div>
+
+              <!-- Live processed input & quality cues -->
+              <div class="processed-box hidden" id="search-processed-box">
+                <div class="field-label">
+                  <span>Đầu vào thực tế đi vào mô hình</span>
+                  <span class="panel-meta">12 chỉ số chất lượng</span>
+                </div>
+                <div class="processed-preview">
+                  <img id="search-proc-img" class="processed-thumb" alt="Ảnh sau khi áp nhiễu">
+                  <div class="processed-text" id="search-proc-title"></div>
+                </div>
+                <div class="cue-mini-grid" id="search-cue-grid"></div>
+              </div>
+            </div>
+
+            <!-- Right Results Bench -->
+            <div class="results-stage">
+              <!-- Telemetry Strip -->
+              <div class="telemetry-bar" id="search-telemetry">
+                <span class="telemetry-item">Kho chỉ mục <span class="telemetry-val" id="tel-cat-size">200</span></span>
+                <span class="telemetry-sep" aria-hidden="true"></span>
+                <span class="telemetry-item">Tầng 1 CLIP <span class="telemetry-val" id="tel-s1">--</span></span>
+                <span class="telemetry-sep" aria-hidden="true"></span>
+                <span class="telemetry-item">Tầng 2 NAM-PM <span class="telemetry-val" id="tel-s2">--</span></span>
+                <span class="telemetry-sep" aria-hidden="true"></span>
+                <span class="telemetry-item">Ngưỡng khớp <span class="telemetry-val" id="tel-th">--</span></span>
+              </div>
+
+              <!-- Signature QCA-Gate Calibration Panel (Top-1) -->
+              <div class="gate-card hidden" id="search-gate-card">
+                <div class="gate-top">
+                  <div>
+                    <div class="panel-meta">Cổng tự thích nghi QCA-Gate · Ứng viên #1</div>
+                    <div class="gate-verdict-row mt-3">
+                      <span class="score-hero" id="top1-nampm-score">0.0%</span>
+                      <span class="tag" id="top1-verdict-tag">Chờ quét</span>
+                      <span class="score-vs">Naive Fusion: <span class="mono" id="top1-naive-score">--</span></span>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" id="top1-compare-btn">
+                    <span>So sánh 1-vs-1</span>
+                  </button>
+                </div>
+
+                <div>
+                  <div class="gate-bar-track" aria-label="Tỷ trọng phân bổ Softmax của cổng QCA-Gate giữa kênh ảnh và văn bản">
+                    <div class="gate-seg img" id="gate-seg-img" style="width: 50%"></div>
+                    <div class="gate-seg txt" id="gate-seg-txt" style="width: 50%"></div>
+                  </div>
+                  <div class="gate-legend mt-3">
+                    <span class="legend-item"><span class="legend-swatch img"></span>Kênh ảnh g_img <span class="legend-val" id="gate-val-img">--</span></span>
+                    <span class="legend-item"><span class="legend-swatch txt"></span>Kênh văn bản g_txt <span class="legend-val" id="gate-val-txt">--</span></span>
+                    <span class="legend-item"><span class="legend-swatch cross"></span>Cầu nối chéo g_cross <span class="legend-val" id="gate-val-cross">--</span></span>
+                  </div>
+                </div>
+
+                <p class="gate-note" id="gate-diagnosis"></p>
+              </div>
+
+              <!-- Ranked Candidate Ledger -->
+              <div class="ledger hidden" id="search-ledger">
+                <div class="ledger-head">
+                  <span>Hạng</span>
+                  <span>Ảnh</span>
+                  <span>Sản phẩm trong kho Lazada VN</span>
+                  <span>Cổng QCA</span>
+                  <span style="text-align:right">NAM-PM / Naive</span>
+                  <span style="text-align:right">Thao tác</span>
+                </div>
+                <div id="search-results-body"></div>
+              </div>
+
+              <!-- Initial Empty State -->
+              <div class="empty-box" id="search-empty">
+                <p class="empty-title">Sẵn sàng quét kho sản phẩm thật</p>
+                <p class="empty-desc">Chọn 1 mẫu thử ở cột trái, dán ảnh từ Shopee/Lazada bằng Ctrl+V hoặc gửi trực tiếp từ tiện ích trình duyệt để hệ thống tự lọc 3 tầng và xếp hạng.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 1B: BATCH CLUSTERING & CSV DEDUPLICATION -->
+        <section class="view-panel" id="view-cluster" aria-label="Gom cụm sản phẩm trùng lặp và ghép CSV hàng loạt">
+          <div class="panel">
+            <div class="cluster-toolbar">
+              <div>
+                <h2 class="panel-title">Gom cụm tự động & khử trùng lặp hàng loạt</h2>
+                <p class="panel-meta">Đầu vào là bảng danh sách tin đăng hỗn độn nhiều shop / nhiều sàn — NAM-PM tự gom thành từng cụm sản phẩm thật, xếp giá rẻ nhất và chặn xung đột SKU</p>
+              </div>
+              <div class="topbar-actions">
+                <a href="/api/cluster/sample-csv" class="btn btn-ghost btn-sm" id="download-sample-csv">Tải file CSV mẫu</a>
+                <button type="button" class="btn btn-secondary btn-sm" id="export-cluster-csv" disabled>Xuất kết quả CSV (Excel)</button>
+              </div>
+            </div>
+
+            <div class="pill-row mt-4" id="cluster-mode-pills">
+              <button type="button" class="pill active" data-cmode="benchmark">Mẫu kiểm chứng đa sàn (33 tin có nhiễu)</button>
+              <button type="button" class="pill" data-cmode="upload">Tải file CSV / Excel (.csv, .xlsx)</button>
+              <button type="button" class="pill" data-cmode="clips">Gom cụm hộp thư tiện ích (Shopee / Lazada)</button>
+            </div>
+
+            <!-- Mode 1: Benchmark Controls -->
+            <div class="cluster-controls" id="cluster-ctrl-benchmark">
+              <div class="field" style="width:290px;">
+                <label class="field-label" for="cluster-noise-mode">Mức độ nhiễu dữ liệu</label>
+                <select id="cluster-noise-mode" class="select">
+                  <option value="true">Nhiễu hỗn hợp (Banner, Spam, Thiếu ảnh)</option>
+                  <option value="false">Dữ liệu sạch (chỉ khác góc chụp)</option>
+                </select>
+              </div>
+              <div class="field" style="width:160px;">
+                <label class="field-label" for="cluster-num-prods">Số nhóm gốc</label>
+                <select id="cluster-num-prods" class="select">
+                  <option value="10">10 nhóm (~29 tin)</option>
+                  <option value="12" selected>12 nhóm (~33 tin)</option>
+                  <option value="16">16 nhóm (~41 tin)</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-primary" id="run-cluster-bench-btn" style="align-self:flex-end;">Chạy gom cụm NAM-PM</button>
+            </div>
+
+            <!-- Mode 2: CSV/Excel Upload Controls -->
+            <div class="cluster-controls hidden" id="cluster-ctrl-upload">
+              <div class="csv-drop" id="csv-dropzone" tabindex="0" role="button" aria-label="Chọn file CSV hoặc Excel để gom cụm hàng loạt">
+                <input type="file" id="csv-file-input" accept=".csv,.xlsx,.xls" class="sr-only">
+                <div>
+                  <div style="font-size:13px; font-weight:500;" id="csv-file-label">Chọn file .csv hoặc .xlsx (tối đa 120 dòng)</div>
+                  <div class="panel-meta">Cột hỗ trợ: title (bắt buộc), image_url, price, source, variants, group_id (tùy chọn)</div>
+                </div>
+                <span class="btn btn-secondary btn-sm">Chọn file</span>
+              </div>
+              <button type="button" class="btn btn-primary" id="run-cluster-upload-btn" disabled>Gom cụm file đã chọn</button>
+            </div>
+
+            <!-- Mode 3: Clips Controls -->
+            <div class="cluster-controls hidden" id="cluster-ctrl-clips">
+              <p class="panel-meta" style="flex:1;">Chạy thuật toán gom cụm 3 tầng trên toàn bộ các sản phẩm bạn đã bắt hoặc nạp từ trang tìm kiếm Shopee, Lazada, Tiki.</p>
+              <button type="button" class="btn btn-primary" id="run-cluster-clips-btn">Gom cụm hộp thư tiện ích</button>
+            </div>
+          </div>
+
+          <!-- Results Container -->
+          <div id="cluster-results" class="hidden">
+            <!-- Summary KPIs -->
+            <div class="cluster-kpi-grid mt-4">
+              <div class="metric-tile"><span class="metric-k">Tổng tin đăng vào</span><span class="metric-v" id="cl-kpi-items">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Nhóm trùng (≥2 shop)</span><span class="metric-v" id="cl-kpi-dups">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Sản phẩm đơn lẻ</span><span class="metric-v" id="cl-kpi-singles">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Xung đột SKU đã chặn</span><span class="metric-v" id="cl-kpi-blocked">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Thời gian xử lý GPU</span><span class="metric-v" id="cl-kpi-time">--</span></div>
+            </div>
+
+            <!-- Ground-Truth Metrics: NAM-PM vs Naive Fusion (shown when group_id / benchmark GT exists) -->
+            <div class="cluster-bench-grid mt-4 hidden" id="cluster-metrics-box">
+              <div class="verdict-box highlight">
+                <div class="panel-header" style="margin-bottom:0">
+                  <h3 class="panel-title">Chất lượng gom cụm · NAM-PM (QCA-Gate + Tầng 3)</h3>
+                  <span class="tag tag-ok" id="cl-nam-count-tag">--</span>
+                </div>
+                <div class="metric-strip">
+                  <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-nam-f1">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-nam-ari">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-nam-p">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-nam-r">--</span></div>
+                </div>
+              </div>
+              <div class="verdict-box">
+                <div class="panel-header" style="margin-bottom:0">
+                  <h3 class="panel-title">Đối chứng · Naive Fusion (Không cổng, không Tầng 3)</h3>
+                  <span class="tag" id="cl-naive-count-tag">--</span>
+                </div>
+                <div class="metric-strip">
+                  <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-naive-f1">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-naive-ari">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-naive-p">--</span></div>
+                  <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-naive-r">--</span></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Duplicate Clusters (Price Comparison Groups) -->
+            <div class="mt-5">
+              <div class="panel-header">
+                <h3 class="panel-title">Danh sách cụm sản phẩm trùng nhau (xếp từ giá rẻ nhất)</h3>
+                <span class="panel-meta" id="cl-dup-caption"></span>
+              </div>
+              <div class="cluster-list" id="cl-dup-list"></div>
+            </div>
+
+            <!-- Blocked Sibling-SKU Conflicts -->
+            <div class="panel mt-5 hidden" id="cl-blocked-panel">
+              <div class="panel-header">
+                <h3 class="panel-title">Các cặp dễ nhầm cùng hãng đã bị Tầng 3 chặn ghép nhầm</h3>
+                <span class="panel-meta">Giống bao bì hoặc thương hiệu nhưng xung đột mã model / công dụng / dung tích</span>
+              </div>
+              <div id="cl-blocked-list"></div>
+            </div>
+
+            <!-- Singletons -->
+            <div class="mt-5 hidden" id="cl-single-section">
+              <div class="panel-header">
+                <h3 class="panel-title">Sản phẩm đơn lẻ (chỉ có 1 shop đăng)</h3>
+                <span class="panel-meta" id="cl-single-caption"></span>
+              </div>
+              <div class="singleton-grid" id="cl-single-grid"></div>
+            </div>
+          </div>
+
+          <div class="empty-box mt-4" id="cluster-empty">
+            <p class="empty-title">Chưa chạy gom cụm</p>
+            <p class="empty-desc">Bấm Chạy gom cụm NAM-PM trên mẫu kiểm chứng đa sàn (có sẵn nhiễu banner, spam, thiếu ảnh) hoặc tải file CSV/Excel của bạn để gom nhóm tự động.</p>
+          </div>
+        </section>
+
+        <!-- VIEW 2: 1-VS-1 QCA-GATE DIAGNOSTIC LAB -->
+        <section class="view-panel" id="view-compare" aria-label="So sánh cặp 1-vs-1">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Kịch bản kiểm chứng nhanh</h2>
+                <p class="panel-meta">Kiểm tra phản ứng của NAM-PM so với Naive Fusion trước các loại nhiễu thực tế</p>
+              </div>
+              <div class="pill-row" id="compare-presets">
+                <button type="button" class="pill" data-preset="banner">Cùng SP · Ảnh dính banner</button>
+                <button type="button" class="pill" data-preset="missing_img">Cùng SP · Thiếu ảnh hoàn toàn</button>
+                <button type="button" class="pill" data-preset="spam_txt">Cùng SP · Tiêu đề spam Shopee</button>
+                <button type="button" class="pill" data-preset="diff_item">Khác SP · Cùng ngành hàng</button>
+              </div>
+            </div>
+
+            <div class="compare-grid">
+              <!-- Side A -->
+              <div class="form-stack">
+                <div class="panel-header" style="margin-bottom: 0;">
+                  <h3 class="panel-title">Sản phẩm A · Gốc / Sàn 1</h3>
+                  <span class="panel-meta" id="cmp-a-badge">Chưa chọn</span>
+                </div>
+                <div class="dropzone" id="cmp-a-dropzone" tabindex="0" role="button" aria-label="Tải ảnh sản phẩm A">
+                  <input type="file" id="cmp-a-file" accept="image/*" class="sr-only">
+                  <div class="dropzone-empty" id="cmp-a-empty">
+                    <div class="dropzone-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>
+                      </svg>
+                    </div>
+                    <span>Chọn ảnh sản phẩm A</span>
+                  </div>
+                  <img id="cmp-a-img" class="dropzone-img hidden" alt="Ảnh sản phẩm A">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="cmp-a-title">Tiêu đề sản phẩm A</label>
+                  <textarea id="cmp-a-title" class="textarea" placeholder="Tiêu đề sản phẩm sàn 1..."></textarea>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="cmp-a-variants">Phân loại Loại có sẵn ở A (tự đọc từ tiện ích, phân cách bởi dấu phẩy)</label>
+                  <input type="text" id="cmp-a-variants" class="input" placeholder="Ví dụ: Sleeping Mask (mới), LipScrub (mới), Healbalm (mới)...">
+                </div>
+              </div>
+
+              <!-- Side B -->
+              <div class="form-stack">
+                <div class="panel-header" style="margin-bottom: 0;">
+                  <h3 class="panel-title">Sản phẩm B · Kiểm tra / Sàn 2</h3>
+                  <span class="panel-meta" id="cmp-b-badge">Chưa chọn</span>
+                </div>
+                <div class="dropzone" id="cmp-b-dropzone" tabindex="0" role="button" aria-label="Tải ảnh sản phẩm B">
+                  <input type="file" id="cmp-b-file" accept="image/*" class="sr-only">
+                  <div class="dropzone-empty" id="cmp-b-empty">
+                    <div class="dropzone-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>
+                      </svg>
+                    </div>
+                    <span>Chọn ảnh sản phẩm B</span>
+                  </div>
+                  <img id="cmp-b-img" class="dropzone-img hidden" alt="Ảnh sản phẩm B">
+                </div>
+                <div class="field">
+                  <label class="field-label" for="cmp-b-title">Tiêu đề sản phẩm B</label>
+                  <textarea id="cmp-b-title" class="textarea" placeholder="Tiêu đề sản phẩm sàn 2..."></textarea>
+                </div>
+                <div class="field">
+                  <label class="field-label" for="cmp-b-variants">Phân loại Loại có sẵn ở B (nếu là trang nhiều lựa chọn)</label>
+                  <input type="text" id="cmp-b-variants" class="input" placeholder="Để trống nếu B chỉ bán 1 loại riêng lẻ">
+                </div>
+                <div class="noise-row">
+                  <div class="field">
+                    <label class="field-label" for="cmp-b-img-noise">Giả lập nhiễu ảnh B</label>
+                    <select id="cmp-b-img-noise" class="select">
+                      <option value="clean">Sạch</option>
+                      <option value="banner">Đóng khung banner</option>
+                      <option value="blur">Mờ nhòe</option>
+                      <option value="crop">Cắt lệch</option>
+                      <option value="missing">Thiếu ảnh</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label class="field-label" for="cmp-b-txt-noise">Giả lập nhiễu tiêu đề B</label>
+                    <select id="cmp-b-txt-noise" class="select">
+                      <option value="clean">Sạch</option>
+                      <option value="spam">Chèn spam từ khóa</option>
+                      <option value="truncate">Cắt ngắn tiêu đề</option>
+                      <option value="missing">Thiếu tiêu đề</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="topbar-actions mt-5">
+              <button type="button" class="btn btn-primary" id="run-compare-btn">
+                <span>Đối khớp sản phẩm A và B</span>
+              </button>
+              <button type="button" class="btn btn-secondary" id="swap-compare-btn">
+                <span>Đảo A và B</span>
+              </button>
+              <span class="panel-meta" id="cmp-latency-label" style="margin-left:auto"></span>
+            </div>
+          </div>
+
+          <!-- Compare Results Container -->
+          <div id="cmp-results" class="hidden">
+            <div class="verdict-grid">
+              <div class="verdict-box highlight">
+                <div class="panel-header" style="margin-bottom:0">
+                  <h3 class="panel-title">NAM-PM · Mô hình đề xuất (Có QCA-Gate)</h3>
+                  <span class="tag" id="cmp-nam-tag">--</span>
+                </div>
+                <div class="gate-verdict-row">
+                  <span class="score-hero" id="cmp-nam-prob">--</span>
+                  <span class="panel-meta">Ngưỡng <span class="mono" id="cmp-nam-th">--</span></span>
+                </div>
+                <div>
+                  <div class="gate-bar-track">
+                    <div class="gate-seg img" id="cmp-g-img" style="width:50%"></div>
+                    <div class="gate-seg txt" id="cmp-g-txt" style="width:50%"></div>
+                  </div>
+                  <div class="gate-legend mt-3">
+                    <span class="legend-item"><span class="legend-swatch img"></span>g_img <span class="legend-val" id="cmp-g-img-v">--</span></span>
+                    <span class="legend-item"><span class="legend-swatch txt"></span>g_txt <span class="legend-val" id="cmp-g-txt-v">--</span></span>
+                    <span class="legend-item"><span class="legend-swatch cross"></span>g_cross <span class="legend-val" id="cmp-g-cross-v">--</span></span>
+                  </div>
+                </div>
+                <p class="gate-note" id="cmp-diagnosis"></p>
+                <div class="audit-box hidden" id="cmp-sku-audit"></div>
+              </div>
+
+              <div class="verdict-box">
+                <div class="panel-header" style="margin-bottom:0">
+                  <h3 class="panel-title">Naive Fusion · Đối chứng (Không có cổng)</h3>
+                  <span class="tag" id="cmp-naive-tag">--</span>
+                </div>
+                <div class="gate-verdict-row">
+                  <span class="score-hero" id="cmp-naive-prob">--</span>
+                  <span class="panel-meta">Ngưỡng <span class="mono" id="cmp-naive-th">--</span></span>
+                </div>
+                <div class="processed-preview">
+                  <img id="cmp-proc-b-img" class="processed-thumb" alt="Ảnh B sau xử lý nhiễu">
+                  <div>
+                    <div class="panel-meta">Sản phẩm B thực tế đưa vào mô hình</div>
+                    <div class="processed-text" id="cmp-proc-b-title"></div>
+                  </div>
+                </div>
+                <div class="metric-strip">
+                  <div class="metric-tile">
+                    <span class="metric-k">Cosine ảnh</span>
+                    <span class="metric-v" id="cmp-cos-img">--</span>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="metric-k">Cosine chữ</span>
+                    <span class="metric-v" id="cmp-cos-txt">--</span>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="metric-k">Nhánh ảnh</span>
+                    <span class="metric-v" id="cmp-aux-img">--</span>
+                  </div>
+                  <div class="metric-tile">
+                    <span class="metric-k">Nhánh chữ</span>
+                    <span class="metric-v" id="cmp-aux-txt">--</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel mt-4">
+              <div class="panel-header">
+                <h3 class="panel-title">Bảng đối chiếu 12 chỉ số chất lượng (Sản phẩm A và B)</h3>
+                <span class="panel-meta">Tín hiệu đầu vào cho bộ điều khiển QCA-Gate</span>
+              </div>
+              <table class="cue-table">
+                <thead>
+                  <tr>
+                    <th>Chỉ số chất lượng</th>
+                    <th>Kênh</th>
+                    <th class="num-col">Sản phẩm A</th>
+                    <th class="num-col">Sản phẩm B</th>
+                  </tr>
+                </thead>
+                <tbody id="cmp-cues-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW 3: LAZADA VN REAL CATALOG -->
+        <section class="view-panel" id="view-catalog" aria-label="Kho Lazada VN">
+          <div class="cat-toolbar">
+            <div class="pill-row" id="catalog-cat-pills"></div>
+            <search class="search-wrap">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+              </svg>
+              <label for="catalog-search-input" class="sr-only">Tìm kiếm trong kho Lazada VN</label>
+              <input type="search" id="catalog-search-input" class="input" placeholder="Lọc theo tên sản phẩm...">
+            </search>
+          </div>
+          <div class="catalog-grid" id="catalog-grid"></div>
+        </section>
+
+        <!-- VIEW 4: EXTENSION LIVE CLIPS INBOX -->
+        <section class="view-panel" id="view-clips" aria-label="Tiện ích trình duyệt">
+          <div class="panel">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Sản phẩm đã bắt từ Shopee, Lazada, Tiki</h2>
+                <p class="panel-meta">Bấm 1 lần trên tiện ích Chrome/Edge để gửi trực tiếp vào Workbench mà không cần chụp màn hình</p>
+              </div>
+              <div class="topbar-actions">
+                <button type="button" class="btn btn-secondary btn-sm" id="refresh-clips-btn">
+                  <span>Làm mới</span>
+                </button>
+                <button type="button" class="btn btn-primary btn-sm" id="clips-install-btn">
+                  <span>Hướng dẫn cài 3 bước</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="clips-list" id="clips-list"></div>
+
+            <div class="empty-box hidden" id="clips-empty">
+              <p class="empty-title">Chưa có sản phẩm nào gửi từ trình duyệt</p>
+              <p class="empty-desc">Cài tiện ích cục bộ trong thư mục chrome_extension lên Chrome hoặc Edge, sau đó mở một trang sản phẩm trên Shopee hoặc Lazada và bấm nút tiện ích.</p>
+              <button type="button" class="btn btn-secondary btn-sm" id="clips-empty-guide-btn">Xem hướng dẫn cài đặt</button>
+            </div>
+          </div>
+
+          <div class="panel mt-4">
+            <div class="panel-header">
+              <h3 class="panel-title">Cài đặt tiện ích cục bộ trên Chrome hoặc Edge</h3>
+              <span class="panel-meta">Manifest V3 · Chạy trực tiếp trên máy cá nhân</span>
+            </div>
+            <div class="path-box">
+              <span id="ext-folder-path">c:\Users\leant\Downloads\học máy\chrome_extension</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="copy-ext-path-btn">Sao chép đường dẫn</button>
+            </div>
+            <div class="steps-grid mt-4">
+              <div class="step-card">
+                <span class="step-num">Bước 01</span>
+                <div class="step-title">Mở trang quản lý tiện ích</div>
+                <p class="step-desc">Truy cập <code>chrome://extensions</code> trên Chrome hoặc <code>edge://extensions</code> trên Edge, sau đó bật công tắc Chế độ dành cho nhà phát triển (Developer mode).</p>
+              </div>
+              <div class="step-card">
+                <span class="step-num">Bước 02</span>
+                <div class="step-title">Tải thư mục đã giải nén</div>
+                <p class="step-desc">Chọn nút Tải tiện ích đã giải nén (Load unpacked) và trỏ thẳng vào thư mục <code>chrome_extension</code> ở đường dẫn phía trên.</p>
+              </div>
+              <div class="step-card">
+                <span class="step-num">Bước 03</span>
+                <div class="step-title">Bắt sản phẩm 1 chạm hoặc nạp cả trang tìm kiếm</div>
+                <p class="step-desc">Mở trang sản phẩm Shopee/Lazada để quét (tự đọc cả phân loại Loại), hoặc mở trang kết quả tìm kiếm rồi bấm Nạp cả trang vào kho để đối khớp hàng loạt đa shop.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Native Dialog: Candidate Detail Inspector -->
+  <dialog id="detail-dialog" class="modal" closedby="any" aria-labelledby="detail-dialog-title">
+    <div class="modal-head">
+      <h2 class="panel-title" id="detail-dialog-title">Chi tiết kết quả đối khớp</h2>
+      <button type="button" class="icon-btn" id="detail-dialog-close" aria-label="Đóng hộp thoại">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body" id="detail-dialog-body"></div>
+  </dialog>
+
+  <!-- Native Dialog: Extension Setup Guide -->
+  <dialog id="ext-dialog" class="modal" closedby="any" aria-labelledby="ext-dialog-title">
+    <div class="modal-head">
+      <h2 class="panel-title" id="ext-dialog-title">Cài tiện ích bắt sản phẩm Shopee và Lazada</h2>
+      <button type="button" class="icon-btn" id="ext-dialog-close" aria-label="Đóng hộp thoại">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M18 6 6 18"/><path d="m6 6 12 12"/>
+        </svg>
+      </button>
+    </div>
+    <div class="modal-body">
+      <p class="panel-meta" style="font-size:13px; color:var(--text-secondary)">Tiện ích đọc trực tiếp tiêu đề, ảnh chính và giá từ tab sản phẩm bạn đang mở rồi gửi về máy chủ cục bộ ở cổng 8000, không cần chụp màn hình hay tải ảnh thủ công.</p>
+      <div class="path-box">
+        <span>c:\Users\leant\Downloads\học máy\chrome_extension</span>
+        <button type="button" class="btn btn-secondary btn-sm" id="modal-copy-path-btn">Sao chép</button>
+      </div>
+      <div class="steps-grid">
+        <div class="step-card">
+          <span class="step-num">Bước 01</span>
+          <div class="step-title">Bật Developer mode</div>
+          <p class="step-desc">Vào <code>chrome://extensions</code> hoặc <code>edge://extensions</code> và bật chế độ nhà phát triển ở góc trên.</p>
+        </div>
+        <div class="step-card">
+          <span class="step-num">Bước 02</span>
+          <div class="step-title">Load unpacked</div>
+          <p class="step-desc">Chọn thư mục <code>chrome_extension</code> theo đường dẫn trên.</p>
+        </div>
+        <div class="step-card">
+          <span class="step-num">Bước 03</span>
+          <div class="step-title">Bấm 1 chạm trên sàn</div>
+          <p class="step-desc">Mở trang sản phẩm Shopee/Lazada và bấm biểu tượng NAM-PM để quét ngay.</p>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="sr-status" class="sr-only" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

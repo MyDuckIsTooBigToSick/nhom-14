@@ -1,0 +1,30 @@
+% ==============================================================================
+% CONFIG: FONTS.TEX
+% CẤU HÌNH TYPOGRAPHY CHUẨN LATIN MODERN CỦA LATEX (Tương thích Overleaf & Tectonic)
+% Hỗ trợ đầy đủ tiếng Việt Unicode với XeLaTeX/LuaLaTeX.
+% ==============================================================================
+
+\IfFontExistsTF{Latin Modern Roman}{
+    \setmainfont{Latin Modern Roman}[Ligatures = TeX]
+    \setsansfont{Latin Modern Sans}[Ligatures = TeX]
+    \setmonofont{Latin Modern Mono}[Scale = 0.9, Ligatures = TeX]
+}{
+    \IfFontExistsTF{Times New Roman}{
+        \setmainfont{Times New Roman}[Ligatures = TeX]
+        \setsansfont{Arial}[Ligatures = TeX]
+        \setmonofont{Consolas}[Scale = 0.85]
+    }{
+        \setmainfont{lmroman12-regular.otf}[
+            BoldFont = lmroman12-bold.otf,
+            ItalicFont = lmroman12-italic.otf,
+            BoldItalicFont = lmroman10-bolditalic.otf,
+            Ligatures = TeX
+        ]
+        \setsansfont{lmsans12-regular.otf}[
+            BoldFont = lmsans10-bold.otf,
+            ItalicFont = lmsans12-oblique.otf,
+            Ligatures = TeX
+        ]
+        \setmonofont{lmmono10-regular.otf}[Scale = 0.9]
+    }
+}

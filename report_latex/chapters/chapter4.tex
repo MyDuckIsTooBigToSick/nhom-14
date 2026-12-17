@@ -1,0 +1,254 @@
+% ==============================================================================
+% CHƯƠNG 4: TRIỂN KHAI VÀ THỰC NGHIỆM
+% ==============================================================================
+
+\chapter{TRIỂN KHAI VÀ THỰC NGHIỆM}
+\label{chap:trienkhai}
+
+\section{Môi trường thực nghiệm, dữ liệu và kiểm toán chống rò rỉ}
+\label{sec:moitruong}
+
+\subsection{Môi trường phần cứng và phần mềm}
+Toàn bộ quá trình trích xuất đặc trưng CLIP, huấn luyện 8 mô hình, chạy các bài kiểm thử áp lực nhiễu và vận hành Demo được thực thi đồng nhất trên một hệ thống phần cứng:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Phần cứng:} CPU AMD Ryzen 5 7535HS (12 luồng), 16 GB RAM, GPU NVIDIA GeForce RTX 4050 Laptop (6 GB VRAM, CUDA 12.6).
+    \item \textbf{Phần mềm:} Windows 11 64-bit, Python 3.10.11 trong môi trường ảo cô lập (\texttt{.venv}), PyTorch 2.6.0+cu124 \cite{paszke2019pytorch}, Transformers 5.20.2 \cite{wolf2020transformers}, Sentence-Transformers 6.3.0 \cite{reimers2019sbert}, Scikit-learn 1.7.2 \cite{pedregosa2011scikit} và Gradio 6.33.0.
+\end{itemize}
+
+\subsection{Bộ dữ liệu Amazon Berkeley Objects và quy trình chia tách 0\% rò rỉ}
+Tập huấn luyện và chuẩn đánh giá chính là \textbf{Amazon Berkeley Objects -- Product Matching} (\texttt{bpiwowar/abo-matching}) \cite{collins2022abo,bpiwowar2024abo}, bao gồm 20.000 sản phẩm TMĐT thực tế thuộc 222 danh mục (giày dép, ốp điện thoại, đồ gia dụng, nội thất, mỹ phẩm...) -- bổ trợ góc nhìn đa phương thức ảnh--chữ bên cạnh các tập chuẩn thiên về văn bản như WDC Product Matching \cite{primpeli2019wdc}. Mỗi sản phẩm có hai góc ảnh thực tế (\texttt{image\_main}, \texttt{image\_other}) và tiêu đề vế phải được biến đổi mô phỏng cách viết của nhà bán hàng khác (lược thương hiệu, giữ cửa sổ từ, bổ sung màu sắc).
+
+\academicnote{Trong quá trình kiểm toán dữ liệu gốc bằng mã tự động (\texttt{src/data\_prep.py}), nhóm phát hiện \textbf{33 mã sản phẩm (\texttt{item\_id})} bị trùng lặp giữa tập \texttt{train} và tập \texttt{test} công bố ban đầu. Nhóm đã loại bỏ triệt để toàn bộ 33 sản phẩm này khỏi bể huấn luyện trước khi phân chia tập Train/Validation theo nhóm \texttt{item\_id} (75\% / 25\%), bảo đảm độ giao thoa sản phẩm giữa ba tập bằng \textbf{0}.}
+
+\begin{table}[htbp]
+\centering
+\caption{Thống kê chi tiết các tập dữ liệu sau kiểm toán chống rò rỉ (0\% trùng \texttt{item\_id})}
+\label{tab:dataset_splits}
+\begin{tabularx}{\textwidth}{l c c c >{\raggedright\arraybackslash}X}
+    \toprule
+    \textbf{Tập dữ liệu} & \textbf{Số cặp} & \textbf{Sản phẩm riêng biệt} & \textbf{Tỷ lệ dương} & \textbf{Vai trò \& Nguồn gốc} \\
+    \midrule
+    ABO Train & 16.000 & 11.291 & 50,0\% & Huấn luyện mô hình và khớp bộ chuẩn hóa \\
+    ABO Validation & 2.048 & 2.332 & 50,0\% & Chọn checkpoint tối ưu và ngưỡng phân lớp F1 \\
+    ABO Test (Chuẩn) & 7.812 & 3.906 & 50,0\% & Đánh giá cuối cùng, Stress-Test nhiễu \& Ablation \\
+    Lazada VN (2024) & 400 & 200 & 50,0\% & Kiểm thử tổng quát hóa Zero-Shot tiếng Việt (5 ngành hàng) \\
+    \bottomrule
+\end{tabularx}
+\end{table}
+
+Cấu trúc phân bố độ khó cặp kiểm thử và 10 danh mục phổ biến nhất trong bộ dữ liệu ABO được trực quan hóa tại \cref{fig:eda}. Đặc biệt, trong tập kiểm thử 7.812 cặp có tới 1.318 cặp \textit{phủ định khó} (\texttt{same\_type\_same\_brand}, 16,9\%) -- hai sản phẩm khác nhau nhưng cùng thương hiệu và cùng loại hàng -- giúp phép đánh giá phản ánh đúng độ khó thực tế.
+
+\insertfigure[width=0.96\linewidth]{figures/chapter4/fig1_eda_dataset.png}{Phân bố nhóm độ khó trên tập kiểm thử ABO ($N = 7{,}812$) và Top 10 danh mục sản phẩm phổ biến}{fig:eda}
+
+\subsection{Mô phỏng nhiễu dữ liệu TMĐT trên dữ liệu gốc}
+Thay vì cộng nhiễu Gaussian giả lập lên vector đặc trưng, mọi phép nhiễu đều được tác động trực tiếp lên \textbf{ảnh pixel RGB gốc} và \textbf{chuỗi văn bản gốc} trước khi đưa qua bộ mã hóa CLIP trên GPU (\texttt{src/noise\_engine.py} và \texttt{src/feature\_extractor.py}). \cref{fig:noise_ex} minh họa trực quan 5 trạng thái hình ảnh kèm các chỉ số chất lượng nội tại $\vect{q}_I$ đo được tự động (ví dụ: độ nét \texttt{Sharp} giảm mạnh ở ảnh mờ và mất ảnh; độ bão hòa viền \texttt{BorderSat} tăng vọt khi xuất hiện banner khuyến mãi).
+
+\insertfigure[width=0.98\linewidth]{figures/chapter4/fig2_noise_examples.png}{Minh họa các dạng nhiễu hình ảnh TMĐT thực tế và biến thiên của các tín hiệu chất lượng nội tại không nhãn}{fig:noise_ex}
+
+\section{Triển khai mô hình và quy trình huấn luyện}
+\label{sec:huanluyen}
+
+Tuân thủ nguyên tắc thứ tự trích xuất đặc trưng nghiêm ngặt (\textit{Strict Featurization Ordering}), toàn bộ các bộ biến đổi (\texttt{TfidfVectorizer}, \texttt{StandardScaler} cho tín hiệu chất lượng và ngưỡng tối ưu F1) chỉ được khớp trên Train/Validation. \cref{lst:nampm_forward} trích dẫn đoạn mã PyTorch cốt lõi cài đặt khối cổng thích nghi \textbf{QCA-Gate} và hợp nhất phần dư của mô hình \textbf{NAM-PM} trong tệp \texttt{src/models.py}.
+
+\begin{lstlisting}[language=Python, caption={Mã nguồn PyTorch triển khai cơ chế cổng thích nghi QCA-Gate trong NAM-PM}, label={lst:nampm_forward}]
+# 1. Encode visual, textual & cross-modal bridge interactions
+h_i = self.img_encoder(_pair_interaction(e_i1, e_i2))
+h_t = self.txt_encoder(_pair_interaction(e_t1, e_t2))
+z_i, z_t = self.img_head(h_i), self.txt_head(h_t)
+
+s_i12, s_t12 = _cosine_sim(e_i1, e_i2), _cosine_sim(e_t1, e_t2)
+s_it1, s_it2 = _cosine_sim(e_i1, e_t1), _cosine_sim(e_i2, e_t2)
+s_c12, s_c21 = _cosine_sim(e_i1, e_t2), _cosine_sim(e_t1, e_i2)
+h_c = self.cross_encoder(torch.cat([e_i1*e_t2, e_t1*e_i2, s_it1, s_it2, s_c12, s_c21], dim=-1))
+
+# 2. Build label-free diagnostic vector for QCA-Gate
+diag = torch.cat([s_i12, s_t12, s_it1, s_it2, s_c12, s_c21,
+                  h_i.norm(dim=-1, keepdim=True)/16.0, h_t.norm(dim=-1, keepdim=True)/16.0,
+                  (torch.sigmoid(z_i)-0.5).abs()*2.0, (torch.sigmoid(z_t)-0.5).abs()*2.0,
+                  q_i1, q_i2, q_t1, q_t2], dim=-1)
+gate_raw = self.gate_net(diag)
+g_img, g_txt = F.softmax(gate_raw[:, :2], dim=-1).chunk(2, dim=-1)
+g_cross = torch.sigmoid(gate_raw[:, 2:3])
+
+# 3. Noise-adaptive fusion + residual logit connection
+h_joint = torch.cat([g_img * h_i + g_txt * h_t, g_cross * h_c], dim=-1)
+z_final = self.fusion_head(h_joint) + self.res_scale * (g_img * z_i + g_txt * z_t)
+\end{lstlisting}
+
+Để chứng minh giá trị đóng góp thực sự của từng thành phần, nhóm huấn luyện và so sánh đồng thời \textbf{8 cấu hình mô hình} trên cùng tập phân chia cố định với bộ tối ưu AdamW \cite{loshchilov2019adamw}: (1) \texttt{M1\_TFIDF\_LogReg} (mô hình nền cổ điển dựa trên TF-IDF \cite{salton1988tfidf}); (2) \texttt{M2\_Text\_Only}; (3) \texttt{M3\_Image\_Only}; (4) \texttt{M4\_Naive\_Fusion} (ghép nối tĩnh, BCE); (5) \texttt{M4b\_Naive\_Fusion\_NoiseAug} (ghép nối tĩnh có tăng cường nhiễu giống hệt NAM-PM nhằm kiểm soát yếu tố tăng cường dữ liệu); (6) \texttt{M5\_Abl\_GateOnly} (cắt bỏ tín hiệu chất lượng, cầu nối và SCE); (7) \texttt{M6\_Abl\_NAM\_NoSCE} (đầy đủ kiến trúc nhưng chỉ dùng BCE); và (8) \texttt{M7\_NAM\_PM\_Full} (đề xuất đầy đủ).
+
+\section{Kết quả thực nghiệm và phân tích định lượng}
+\label{sec:ketqua_danhgia}
+
+\subsection{Hiệu năng trên tập kiểm thử sạch và nghiên cứu cắt bỏ (Ablation)}
+\cref{tab:clean_bench} và \cref{fig:clean_bench} tổng hợp hiệu năng của 8 mô hình trên toàn bộ 7.812 cặp kiểm thử chuẩn ABO theo các thước đo F1-score, ROC-AUC, PR-AUC và Brier Score \cite{brier1950verification}, kèm khoảng tin cậy thống kê Bootstrap 95\% ($B = 1{,}000$ lần lấy mẫu lại) \cite{efron1993bootstrap}.
+
+\begin{table}[htbp]
+\centering
+\caption{So sánh hiệu năng 8 mô hình trên tập kiểm thử sạch ABO ($N = 7{,}812$ cặp, kèm Bootstrap 95\% CI)}
+\label{tab:clean_bench}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{l c c c c c r c}
+    \toprule
+    \textbf{Mô hình} & \textbf{F1-score} & \textbf{95\% CI (F1)} & \textbf{ROC-AUC} & \textbf{PR-AUC} & \textbf{Brier} & \textbf{Tham số} & \textbf{Trễ (ms)} \\
+    \midrule
+    M1: TF-IDF + LogReg (Cổ điển) & 0,9901 & [0,9879; 0,9922] & 0,9971 & 0,9964 & 0,0091 & 5 & 0,000 \\
+    M2: CLIP Text-Only & 0,9436 & [0,9386; 0,9487] & 0,9814 & 0,9764 & 0,0497 & 296.449 & 0,010 \\
+    M3: CLIP Image-Only & 0,8584 & [0,8502; 0,8664] & 0,9302 & 0,9266 & 0,1205 & 296.449 & 0,010 \\
+    M4: Naive Fusion (BCE) & 0,9533 & [0,9485; 0,9580] & 0,9849 & 0,9744 & 0,0414 & 862.849 & 0,007 \\
+    M4b: Naive Fusion (+NoiseAug) & 0,9475 & [0,9420; 0,9522] & 0,9889 & 0,9881 & 0,0391 & 862.849 & 0,007 \\
+    M5: Ablation Gate-Only & 0,9588 & [0,9546; 0,9630] & 0,9879 & 0,9833 & 0,0382 & 1.127.847 & 0,010 \\
+    M6: Ablation NAM-PM (No SCE) & 0,9638 & [0,9595; 0,9678] & 0,9922 & 0,9910 & 0,0291 & 1.130.151 & 0,010 \\
+    \textbf{M7: NAM-PM Full (Đề xuất)} & \textbf{0,9643} & \textbf{[0,9599; 0,9681]} & \textbf{0,9926} & \textbf{0,9913} & \textbf{0,0325} & \textbf{1.130.151} & \textbf{0,007} \\
+    \bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\insertfigure[width=0.92\linewidth]{figures/chapter4/fig3_clean_benchmark.png}{So sánh F1-score (kèm khoảng tin cậy Bootstrap 95\%) và ROC-AUC trên tập kiểm thử sạch ABO}{fig:clean_bench}
+
+Từ \cref{tab:clean_bench} và \cref{fig:clean_bench} rút ra ba nhận định quan trọng:
+\begin{itemize}[leftmargin=1.5cm]
+    \item Trong nhóm mô hình học sâu đa phương thức, \textbf{NAM-PM Full} đạt kết quả cao nhất (\textbf{F1 = 0,9643}, \textbf{ROC-AUC = 0,9926}, \textbf{PR-AUC = 0,9913}), vượt có ý nghĩa thống kê (khoảng tin cậy 95\% không chồng lấn) so với \texttt{Naive Fusion} (0,9533) và \texttt{Naive Fusion + NoiseAug} (0,9475), đồng thời giữ độ trễ suy luận cực thấp ($0{,}007\text{ ms}$/cặp).
+    \item Chuỗi Ablation khẳng định đóng góp lũy tiến của từng thành phần: ghép nối tĩnh (0,9533) $\to$ bổ sung cổng đặc trưng (0,9588) $\to$ bổ sung QCA-Gate + Cross-Modal Bridge + Modality Dropout (0,9638) $\to$ bổ sung SCE + Confidence Re-weighting (0,9643).
+    \item \textit{Phân tích khách quan về \texttt{M1\_TFIDF\_LogReg} (0,9901 trên tập sạch):} Do tiêu đề vế phải của tập ABO sạch được sinh bằng cách trích cửa sổ từ nguyên vẹn từ tiêu đề gốc nên trùng khớp từ vựng chính xác rất cao. Tuy nhiên, mô hình thuần từ vựng hoàn toàn thất bại khi tiêu đề bị mất, sai chính tả nặng, spam từ khóa hoặc viết lại khác từ vựng giữa các shop Shopee/Lazada.
+\end{itemize}
+
+\subsection{Stress-Test suy giảm hiệu năng khi nhiễu đầu vào tăng từ 0\% đến 50\%}
+\cref{tab:input_stress} và \cref{fig:input_stress} trình bày độ suy giảm F1-score dưới ba kịch bản nhiễu đầu vào tăng dần (0\%, 15\%, 30\%, 50\%): nhiễu hình ảnh, nhiễu văn bản và nhiễu hỗn hợp đa phương thức.
+
+\begin{table}[htbp]
+\centering
+\caption{Kết quả Stress-Test F1-score theo tỷ lệ nhiễu đầu vào tăng dần (0\% $\to$ 50\%)}
+\label{tab:input_stress}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{l c c c c c c c}
+    \toprule
+    \textbf{Kịch bản nhiễu} & \textbf{Tỷ lệ} & \textbf{Text-Only} & \textbf{Img-Only} & \textbf{Naive} & \textbf{Naive+Aug} & \textbf{NAM-PM} & \textbf{Chênh vs Naive} \\
+    \midrule
+    Nhiễu Hình ảnh & 0\%  & 0,9436 & 0,8584 & 0,9533 & 0,9475 & \textbf{0,9643} & +1,10\% \\
+    Nhiễu Hình ảnh & 15\% & 0,9436 & 0,8160 & 0,9463 & 0,9453 & \textbf{0,9633} & +1,70\% \\
+    Nhiễu Hình ảnh & 30\% & 0,9436 & 0,7797 & 0,9393 & 0,9422 & \textbf{0,9603} & +2,10\% \\
+    Nhiễu Hình ảnh & 50\% & 0,9436 & 0,7307 & 0,9274 & 0,9388 & \textbf{0,9575} & \textbf{+3,00\%} \\
+    \midrule
+    Nhiễu Văn bản & 15\% & 0,8933 & 0,8584 & 0,9167 & 0,9277 & \textbf{0,9550} & +3,83\% \\
+    Nhiễu Văn bản & 30\% & 0,8369 & 0,8584 & 0,8824 & 0,9070 & \textbf{0,9430} & +6,06\% \\
+    Nhiễu Văn bản & 50\% & 0,7598 & 0,8584 & 0,8328 & 0,8784 & \textbf{0,9292} & \textbf{+9,65\%} \\
+    \midrule
+    Nhiễu Hỗn hợp & 15\% & 0,9222 & 0,8381 & 0,9349 & 0,9373 & \textbf{0,9581} & +2,32\% \\
+    Nhiễu Hỗn hợp & 30\% & 0,8949 & 0,8189 & 0,9100 & 0,9247 & \textbf{0,9528} & +4,28\% \\
+    Nhiễu Hỗn hợp & 50\% & 0,8624 & 0,7958 & 0,8835 & 0,9106 & \textbf{0,9458} & \textbf{+6,23\%} \\
+    \bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\insertfigure[width=0.98\linewidth]{figures/chapter4/fig4_input_noise_curves.png}{Đường suy giảm F1-score của các mô hình khi tỷ lệ nhiễu ảnh, văn bản và hỗn hợp tăng từ 0\% đến 50\%}{fig:input_stress}
+
+Kết quả tại \cref{tab:input_stress} và \cref{fig:input_stress} cho thấy ở mức 50\% nhiễu hỗn hợp, \texttt{Naive Fusion} tụt mất 6,98\% điểm F1 (từ 0,9533 xuống 0,8835), trong khi \textbf{NAM-PM} chỉ giảm nhẹ 1,85\% (giữ vững \textbf{0,9458}, vượt \texttt{Naive Fusion} \textbf{+6,23\%} và vượt cả \texttt{Naive Fusion + NoiseAug} \textbf{+3,52\%}). Điều này chứng minh hiệu quả vượt trội không đơn thuần đến từ tăng cường dữ liệu mà xuất phát trực tiếp từ kiến trúc cổng thích nghi QCA-Gate và cầu nối Cross-Modal Bridge.
+
+\subsection{Phân tích từng loại nhiễu và cơ chế tự thích nghi của QCA-Gate}
+Để quan sát rõ cách khối \textbf{QCA-Gate} phản ứng trước từng loại nhiễu TMĐT cụ thể, \cref{tab:noise_types} và \cref{fig:gate_behavior} đánh giá riêng từng dạng nhiễu (100\% cặp bị nhiễu một phía ở kênh mục tiêu) kèm phân bổ trọng số trung bình $(g_{\text{img}}, g_{\text{txt}})$.
+
+\begin{table}[htbp]
+\centering
+\caption{Hiệu năng F1-score theo từng dạng nhiễu TMĐT cụ thể và trọng số thích nghi của QCA-Gate}
+\label{tab:noise_types}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{l c c c c c c}
+    \toprule
+    \textbf{Dạng nhiễu cụ thể} & \textbf{Naive F1} & \textbf{Naive+Aug F1} & \textbf{NAM-PM F1} & \textbf{Tăng vs Naive} & \textbf{$g_{\text{img}}$} & \textbf{$g_{\text{txt}}$} \\
+    \midrule
+    Dữ liệu sạch (Clean) & 0,9533 & 0,9475 & \textbf{0,9643} & +1,10\% & 38,1\% & 61,9\% \\
+    Ảnh: Làm mờ + cảm biến (Blur) & 0,8959 & 0,9284 & \textbf{0,9492} & +5,32\% & 24,8\% & 75,2\% \\
+    Ảnh: Banner khuyến mãi TMĐT & 0,9086 & 0,9276 & \textbf{0,9511} & +4,25\% & \textbf{17,4\%} & \textbf{82,6\%} \\
+    Ảnh: Che khuất (Occlusion) & 0,9182 & 0,9379 & \textbf{0,9532} & +3,50\% & 31,9\% & 68,1\% \\
+    Ảnh: Mất/lỗi ảnh (Missing) & 0,8949 & 0,9303 & \textbf{0,9487} & +5,38\% & \textbf{17,6\%} & \textbf{82,4\%} \\
+    \midrule
+    Chữ: Mất từ ngẫu nhiên (Drop) & 0,7190 & 0,8172 & \textbf{0,8935} & +17,45\% & 56,8\% & 43,2\% \\
+    Chữ: Sai chính tả (Typo) & 0,7039 & 0,8150 & \textbf{0,8908} & +18,69\% & 43,0\% & 57,0\% \\
+    Chữ: Nhồi từ khóa SEO (Spam) & 0,5922 & 0,8034 & \textbf{0,8925} & \textbf{+30,02\%} & \textbf{71,0\%} & \textbf{29,0\%} \\
+    Chữ: Thiếu tiêu đề (Missing) & 0,6016 & 0,7835 & \textbf{0,8748} & \textbf{+27,32\%} & \textbf{91,7\%} & \textbf{8,3\%} \\
+    \bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\insertfigure[width=0.95\linewidth]{figures/chapter4/fig5_adaptive_gate_behavior.png}{So sánh F1-score theo từng dạng nhiễu đơn kênh và cơ chế tự dịch chuyển trọng số QCA-Gate}{fig:gate_behavior}
+
+\cref{fig:gate_behavior} cung cấp bằng chứng định lượng rõ nét về khả năng giải thích của NAM-PM: khi ảnh bị che bởi \textit{Banner khuyến mãi} hoặc \textit{Mất ảnh}, QCA-Gate lập tức hạ trọng số ảnh xuống còn \textbf{17,4\%--17,6\%} và chuyển trên 82\% độ tin cậy sang văn bản. Ngược lại, khi tiêu đề bị \textit{Spam SEO} hoặc \textit{Thiếu tiêu đề}, trọng số ảnh tự động tăng vọt lên \textbf{71,0\%} và \textbf{91,7\%}, giúp F1 cao hơn \texttt{Naive Fusion} tới \textbf{+30,02\%} và thậm chí vượt mô hình thuần ảnh \texttt{CLIP Image-Only} (0,8584) nhờ nhánh cầu nối \textbf{Cross-Modal Bridge} đối chiếu chéo ảnh của sản phẩm thiếu tiêu đề với tiêu đề sạch của sản phẩm đối diện.
+
+\subsection{Khả năng chống chịu nhiễu nhãn huấn luyện (0\% $\to$ 30\%)}
+Trong thí nghiệm này, 10\%, 20\% và 30\% nhãn của tập Train bị đảo ngược ngẫu nhiên, sau đó đánh giá trên tập Test sạch và tập Test nhiễu hỗn hợp 30\% (\cref{tab:label_noise} và \cref{fig:label_noise}).
+
+\begin{table}[htbp]
+\centering
+\caption{Hiệu năng F1-score khi tỷ lệ nhiễu nhãn tập huấn luyện tăng từ 0\% đến 30\%}
+\label{tab:label_noise}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{c c c c c c c}
+    \toprule
+    \textbf{Nhiễu nhãn} & \multicolumn{3}{c}{\textbf{Đánh giá trên Test sạch (F1)}} & \multicolumn{3}{c}{\textbf{Đánh giá trên Test nhiễu hỗn hợp 30\% (F1)}} \\
+    \cmidrule(lr){2-4} \cmidrule(lr){5-7}
+    \textbf{(Train)} & \textbf{Naive BCE} & \textbf{NAM (BCE)} & \textbf{NAM Full (SCE)} & \textbf{Naive BCE} & \textbf{NAM (BCE)} & \textbf{NAM Full (SCE)} \\
+    \midrule
+    0\%  & 0,9524 & 0,9638 & \textbf{0,9643} & 0,9065 & 0,9503 & \textbf{0,9528} \\
+    10\% & 0,9471 & \textbf{0,9612} & 0,9588 & 0,8991 & 0,9435 & \textbf{0,9468} \\
+    20\% & 0,9387 & \textbf{0,9531} & 0,9512 & 0,8910 & 0,9364 & \textbf{0,9404} \\
+    30\% & 0,9357 & 0,9408 & \textbf{0,9427} & 0,8886 & 0,9200 & \textbf{0,9233} \\
+    \bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\insertfigure[width=0.95\linewidth]{figures/chapter4/fig6_label_noise_robustness.png}{Độ bền vững của NAM-PM (SCE + Warmup Confidence Re-weighting) khi tỷ lệ đảo nhãn huấn luyện tăng 0\% $\to$ 30\%}{fig:label_noise}
+
+Ở kịch bản thực tế khắc nghiệt nhất (30\% nhãn huấn luyện bị đảo sai kết hợp 30\% nhiễu đầu vào lúc suy luận), \textbf{NAM-PM Full (SCE + Re-weighting)} dẫn đầu tuyệt đối trên mọi mức nhiễu nhãn (đạt \textbf{0,9233} so với \textbf{0,8886} của Naive BCE, tăng \textbf{+3,47\%}), xác nhận vai trò bổ trợ hiệu quả của thành phần RCE và cơ chế hạ trọng số mẫu sai số lớn sau warmup.
+
+\subsection{Phân tích lát cắt lỗi, hiệu chuẩn xác suất và tình huống thực tế}
+\cref{fig:error_analysis} trình bày ma trận nhầm lẫn, độ chính xác theo từng nhóm độ khó trên tập nhiễu hỗn hợp 30\% và đường cong hiệu chuẩn xác suất (\textit{Reliability Diagram}) nhằm kiểm định mức độ tự tin quá mức của mạng sâu theo khuyến nghị của Guo và cộng sự \cite{guo2017calibration}. Tại nhóm cặp dương (\texttt{same\_listing}, 3.906 cặp), độ chính xác tăng từ 91,14\% lên \textbf{96,93\%} (+5,79\%); tại nhóm phủ định khó nhất ({\small\texttt{same\_type\_\allowbreak same\_brand}}, 1.318 cặp), NAM-PM tăng độ chính xác thêm \textbf{+3,11\%} (từ 81,56\% lên 84,67\%).
+
+\insertfigure[width=0.95\linewidth]{figures/chapter4/fig7_error_analysis_confusion_calibration.png}{Ma trận nhầm lẫn, phân tích lát cắt theo độ khó cặp (nhiễu 30\%) và đường cong hiệu chuẩn xác suất}{fig:error_analysis}
+
+\cref{fig:case_studies} minh họa 4 trường hợp định tính thực tế trích từ tập kiểm thử:
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Tình huống 1 (Phục hồi trước Banner khuyến mãi):} Hai mẫu ốp lưng điện thoại khác nhau, ảnh B bị dán banner \textit{FREESHIP XTRA / MALL 100\% AUTH}; \texttt{Naive Fusion} đoán sai ($p = 1{,}000$), trong khi \textbf{NAM-PM} tự động hạ $g_{\text{img}} = 8{,}0\%$, đẩy $g_{\text{txt}} = 92{,}0\%$ và bác bỏ chính xác ($p = 0{,}001$).
+    \item \textbf{Tình huống 2 (Phục hồi trước Spam từ khóa):} Cặp bánh quy \textit{365 Organic Vanilla Wafers} bị chèn spam tiêu đề; \texttt{Naive Fusion} bỏ sót ($p = 0{,}000$), còn \textbf{NAM-PM} đẩy trọng số ảnh lên $g_{\text{img}} = 75{,}1\%$ và khớp chính xác ($p = 1{,}000$).
+    \item \textbf{Tình huống 3 (Phân biệt cặp phủ định khó):} Hai phụ kiện máy tính bảng cùng thương hiệu \textit{AmazonBasics}; \textbf{NAM-PM} phân biệt chuẩn xác ($p = 0{,}006$) trong khi \texttt{Naive Fusion} nhầm lẫn ($p = 0{,}995$).
+    \item \textbf{Tình huống 4 (Phân tích lỗi điển hình -- Failure Mode):} Sản phẩm dầu xả \textit{Solimo Argan Oil Conditioner (Pack of 3)} so với bản 1 chai lẻ. Cả hai mô hình đều nhầm là cùng sản phẩm do bao bì giống hệt nhau và chỉ khác số lượng đóng gói (combo 3 chai vs 1 chai) -- chỉ ra giới hạn của biểu diễn tổng quát khi thiếu bộ đếm số lượng/thuộc tính định lượng.
+\end{enumerate}
+
+\insertfigure[width=0.98\linewidth]{figures/chapter4/fig8_case_studies.png}{Minh họa 4 tình huống thực tế (Case Studies) kèm xác suất dự đoán và phân bổ trọng số QCA-Gate}{fig:case_studies}
+
+\subsection{Kiểm thử tổng quát hóa Zero-Shot trên dữ liệu thực tế Lazada Việt Nam (2024)}
+Để kiểm chứng trực tiếp khả năng áp dụng cho các sàn TMĐT Việt Nam (Shopee, Lazada), nhóm sử dụng bộ dữ liệu thực tế \textbf{Lazada Việt Nam 2024} \cite{trucmtnguyen2024lazada} gồm 200 sản phẩm thuộc 5 ngành hàng (\textit{Điện tử, Thời trang, Sức khỏe \& Sắc đẹp, Nhà cửa \& Đời sống, Mẹ \& Bé}) tạo thành 400 cặp đối khớp (200 cặp cùng sản phẩm từ 2 ảnh chụp thật + 200 cặp phủ định cùng ngành hàng). Tiêu đề tiếng Việt được mã hóa bằng {\small\texttt{clip-ViT-B-32-\allowbreak multilingual-v1}} \cite{reimers2020multilingual} và chạy \textbf{Zero-Shot} (không huấn luyện lại bất kỳ tham số nào).
+
+\begin{table}[htbp]
+\centering
+\caption{Kết quả kiểm thử Zero-Shot trên 400 cặp sản phẩm thực tế Lazada Việt Nam (2024)}
+\label{tab:vn_lazada}
+\begin{adjustbox}{max width=\textwidth}
+\begin{tabular}{l c c c c c c}
+    \toprule
+    \textbf{Kịch bản trên Lazada VN (2024)} & \textbf{Naive F1} & \textbf{Naive AUC} & \textbf{Naive+Aug F1} & \textbf{NAM-PM F1} & \textbf{NAM-PM AUC} & \textbf{QCA-Gate ($g_I / g_T$)} \\
+    \midrule
+    Lazada VN Sạch (Zero-Shot) & 0,6849 & 0,4586 & 0,7313 & \textbf{0,7573} & \textbf{0,9099} & 41,8\% / 58,2\% \\
+    + Banner Shopee/LazMall (100\%) & 0,6711 & 0,4961 & 0,7156 & 0,7007 & \textbf{0,9278} & \textbf{26,4\%} / 73,6\% \\
+    + Ảnh mờ / nhiễu cảm biến (100\%) & 0,6723 & 0,4244 & 0,7055 & \textbf{0,7069} & \textbf{0,9038} & \textbf{30,8\%} / 69,2\% \\
+    + Mất ảnh hoàn toàn (100\%) & 0,6678 & 0,4617 & 0,6981 & 0,6908 & \textbf{0,9466} & \textbf{15,0\%} / 85,0\% \\
+    + Spam SEO tiếng Việt (100\%) & 0,6655 & 0,4559 & 0,7083 & \textbf{0,7727} & \textbf{0,8442} & \textbf{60,4\%} / 39,6\% \\
+    + Thiếu tiêu đề tiếng Việt (100\%) & 0,6493 & 0,4227 & 0,6761 & \textbf{0,7523} & \textbf{0,8145} & \textbf{86,8\%} / 13,2\% \\
+    + Nhiễu hỗn hợp TMĐT VN (50\%) & 0,6838 & 0,4295 & 0,7273 & \textbf{0,7486} & \textbf{0,8928} & 41,3\% / 58,7\% \\
+    \bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{table}
+
+\insertfigure[width=0.95\linewidth]{figures/chapter4/fig9_vn_lazada_zeroshot.png}{Kết quả Zero-Shot và sự dịch chuyển trọng số QCA-Gate trên dữ liệu thực tế Lazada Việt Nam 2024}{fig:vn_lazada}
+
+Phát hiện nổi bật từ \cref{tab:vn_lazada} và \cref{fig:vn_lazada}: khi chuyển miền sang dữ liệu tiếng Việt Lazada 2024, \texttt{Naive Fusion (BCE)} bị sụp đổ năng lực phân tách (\textbf{ROC-AUC chỉ 0,42--0,49}, ngang đoán ngẫu nhiên), trong khi \textbf{NAM-PM} duy trì khả năng xếp hạng rất cao (\textbf{ROC-AUC đạt 0,81--0,95}) và tự động điều chỉnh trọng số QCA-Gate chính xác (hạ $g_{\text{img}}$ xuống 15,0\% khi mất ảnh, tăng lên 86,8\% khi mất tiêu đề tiếng Việt), vượt \texttt{Naive Fusion} \textbf{+7,24\% F1} trên tập sạch và \textbf{+10,72\% F1} dưới kịch bản spam SEO tiếng Việt. Khoảng cách giữa ROC-AUC ($\approx 0{,}91$) và F1 ($\approx 0{,}76$) chủ yếu do độ lệch ngưỡng phân lớp khi chuyển từ tiếng Anh sang tiếng Việt, hoàn toàn có thể hiệu chỉnh nhanh bằng một tập xác thực nhỏ bằng tiếng Việt.
+
+\section{Đóng gói và vận hành ứng dụng Demo}
+\label{sec:donggoi}
+
+Toàn bộ trọng số tốt nhất (\texttt{M7\_NAM\_PM\_Full.pt}, \texttt{M4\_Naive\_Fusion.pt}) và tham số chuẩn hóa tín hiệu chất lượng (\texttt{cue\_scalers.npz}) đã được đóng gói gọn nhẹ (tổng dung lượng $\approx 10{,}9\text{ MB}$) và tích hợp vào ứng dụng \textbf{Gradio Web Demo} (\texttt{src/demo\_app.py}, kèm tệp mở nhanh \texttt{Mo\_Demo\_Nhom14.bat}). Khi kiểm thử trực tiếp trên mẫu thực tế Lazada Việt Nam (\textit{Chảo chống dính Ultra titanium SUNHOUSE ST20-22-26-28-30B} kèm banner khuyến mãi Shopee/LazMall), ứng dụng phản hồi tức thì dưới $200\text{ ms}$, dự đoán chính xác \textbf{KHỚP (99,9\%)} và hiển thị minh bạch trọng số cổng thích nghi, đồng thời tạo đường dẫn chia sẻ công khai giúp cả 4 thành viên cùng truy cập kiểm thử và góp ý.

@@ -1,0 +1,67 @@
+% ==============================================================================
+% CHƯƠNG 1: TỔNG QUAN VỀ ĐỀ TÀI
+% ==============================================================================
+
+\chapter{TỔNG QUAN VỀ ĐỀ TÀI}
+\label{chap:tongquan}
+
+\section{Bối cảnh và tính cấp thiết của đề tài}
+\label{sec:boicanh}
+
+Sự bùng nổ của thương mại điện tử (TMĐT) tại Việt Nam và trên toàn cầu -- đặc biệt trên các sàn giao dịch quy mô lớn như Shopee, Lazada, Tiki và Amazon -- đã tạo ra hàng trăm triệu tin đăng sản phẩm mỗi ngày. Một đặc thù phổ biến của mô hình sàn giao dịch đa người bán (marketplace) là cùng một sản phẩm vật lý có thể được hàng chục đến hàng trăm cửa hàng độc lập đăng tải với tiêu đề, mô tả, góc chụp, ánh sáng và cách trang trí hoàn toàn khác nhau. Do đó, bài toán \textbf{Đối khớp sản phẩm (Product Matching / Entity Resolution)} -- xác định liệu hai tin đăng $p_1$ và $p_2$ có cùng trỏ tới một thực thể sản phẩm duy nhất hay không -- trở thành thành phần cốt lõi cho nhiều tác vụ nghiệp vụ quan trọng như hợp nhất danh mục (catalog deduplication), so sánh giá tự động, phát hiện hàng giả và cá nhân hóa hệ thống gợi ý \cite{mudgal2018deep,primpeli2019wdc,li2020ditto,peeters2021wdc}.
+
+Khác với các tập dữ liệu chuẩn hóa trong phòng thí nghiệm, dữ liệu TMĐT trong thực tế chịu tác động mạnh của \textbf{nhiễu dữ liệu đa phương thức} phát sinh từ hành vi người bán và quy trình thu thập dữ liệu quy mô lớn \cite{zhan2021product1m}:
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Nhiễu hình ảnh (Image Noise):} Người bán thường chèn khung khuyến mãi (\textit{FLASH SALE}, \textit{FREESHIP XTRA}, \textit{LazMall}, \textit{Shopee Mall}), nhãn dán giá và watermark đè trực tiếp lên sản phẩm; ảnh chụp bị mờ do rung tay, thiếu sáng, che khuất hoặc liên kết ảnh bị hỏng (mất ảnh hoàn toàn).
+    \item \textbf{Nhiễu văn bản (Text Noise):} Tiêu đề sản phẩm trên Shopee/Lazada thường xuyên bị nhồi nhét từ khóa SEO (\textit{``giá rẻ'', ``xả kho'', ``hỏa tốc'', ``hàng loại 1''}), viết tắt tùy tiện, sai chính tả, cắt xén mất tên thương hiệu hoặc thậm chí bị bỏ trống.
+    \item \textbf{Lệch pha đa phương thức (Cross-Modal Mismatch):} Khi một trong hai kênh bị phá hủy hoặc mất dữ liệu, mối tương ứng ngữ nghĩa giữa hình ảnh và tiêu đề trong cùng một tin đăng bị đứt gãy \cite{ma2022multimodal}.
+    \item \textbf{Nhiễu nhãn huấn luyện (Label Noise):} Do chi phí gán nhãn thủ công cao, các tập dữ liệu đối khớp quy mô lớn thường được gán nhãn bán tự động hoặc dựa vào danh mục do người bán tự chọn, dẫn tới tỷ lệ 10\%--30\% cặp huấn luyện bị gán sai nhãn \cite{song2023learning,han2018coteaching,wang2019sce}.
+\end{enumerate}
+
+Các mô hình đối khớp truyền thống chỉ sử dụng đơn phương thức (thuần văn bản như DeepMatcher \cite{mudgal2018deep} hay Ditto \cite{li2020ditto}, hoặc thuần hình ảnh) hay hợp nhất đa phương thức ghép nối tĩnh (\textit{Naive Multimodal Fusion}) đều giả định độ tin cậy của hai kênh là cố định và tập nhãn huấn luyện hoàn toàn sạch. Trong môi trường nhiễu thực tế, giả định này bị phá vỡ: nhiễu ở một kênh sẽ kéo tụt chất lượng dự đoán chung \cite{ma2022multimodal}, còn nhãn sai khiến mạng nơ-ron sâu nhanh chóng ghi nhớ nhiễu (\textit{memorization}) và suy giảm mạnh khả năng tổng quát hóa \cite{arpit2017closer,song2023learning}. Vì vậy, nghiên cứu một mô hình đối khớp sản phẩm đa phương thức có khả năng \textbf{tự thích nghi theo độ tin cậy của từng phương thức} và \textbf{bền vững trước nhiễu nhãn} mang tính cấp thiết cao cả về lý thuyết lẫn thực tiễn.
+
+\section{Lý do chọn đề tài}
+\label{sec:lydo}
+
+Nhóm 14 lựa chọn đề tài \textbf{``\reporttitle''} dựa trên ba động lực chính:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Ý nghĩa khoa học:} Bài toán kết hợp chặt chẽ ba nhánh nghiên cứu trọng tâm của Học máy hiện đại gồm học đa phương thức ảnh--ngôn ngữ \cite{baltrusaitis2019multimodal,radford2021clip}, hợp nhất có cổng theo độ tin cậy \cite{arevalo2020gmu,han2023tmc} và học bền vững với nhiễu nhãn \cite{wang2019sce,song2023learning}.
+    \item \textbf{Giá trị thực tiễn cao cho sàn TMĐT Việt Nam:} Kiến trúc đề xuất không chỉ được kiểm định trên bộ dữ liệu học thuật quốc tế (Amazon Berkeley Objects \cite{collins2022abo,bpiwowar2024abo}) mà còn được kiểm thử xuyên ngôn ngữ trực tiếp trên dữ liệu thực tế từ \textbf{Lazada Việt Nam 2024} \cite{trucmtnguyen2024lazada} thông qua bộ mã hóa đa ngôn ngữ tiếng Việt \cite{reimers2020multilingual}.
+    \item \textbf{Tính hoàn thiện từ nghiên cứu đến sản phẩm:} Đề tài bao phủ trọn vẹn quy trình một dự án học máy end-to-end: kiểm toán dữ liệu chống rò rỉ, xây dựng bộ mô phỏng nhiễu TMĐT, huấn luyện so sánh 8 mô hình, kiểm chứng thống kê Bootstrap 95\% CI và đóng gói Web Demo trực quan.
+\end{itemize}
+
+\section{Mục tiêu nghiên cứu}
+\label{sec:muctieu}
+
+Đề tài hướng tới bốn mục tiêu cụ thể:
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Xây dựng quy trình dữ liệu và bộ chuẩn mô phỏng nhiễu TMĐT:} Chuẩn hóa bộ dữ liệu Amazon Berkeley Objects theo nguyên tắc tách biệt hoàn toàn theo mã sản phẩm (\textit{zero item-leakage}) và phát triển mô-đun mô phỏng 4 dạng nhiễu thực tế trên ảnh pixel gốc, chuỗi văn bản gốc và nhãn huấn luyện.
+    \item \textbf{Đề xuất kiến trúc thích nghi nhiễu NAM-PM:} Thiết kế bộ cổng \textbf{QCA-Gate} kết hợp 12 tín hiệu chất lượng nội tại không cần nhãn, nhánh cầu nối liên phương thức (\textit{Cross-Modal Bridge}) và hàm mất mát chịu nhiễu \textbf{NAM-Loss} (Symmetric Cross-Entropy + Warmup Confidence Re-weighting).
+    \item \textbf{Thực nghiệm định lượng toàn diện và kiểm thử sàn Việt Nam:} So sánh công bằng 8 mô hình (cổ điển, đơn phương thức, ghép nối tĩnh, tăng cường dữ liệu, cắt bỏ và đề xuất) ở các mức nhiễu đầu vào 0\%--50\%, nhiễu nhãn 0\%--30\% và kiểm thử Zero-Shot trên dữ liệu Lazada Việt Nam 2024.
+    \item \textbf{Đóng gói ứng dụng Demo tương tác:} Xây dựng giao diện Gradio hỗ trợ tiếng Việt cho phép tải trực tiếp ảnh và tiêu đề từ Shopee/Lazada, mô phỏng nhiễu thời gian thực và quan sát trọng số thích nghi của mô hình.
+\end{enumerate}
+
+\section{Đối tượng và phạm vi nghiên cứu}
+\label{sec:phamvi}
+
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Đối tượng nghiên cứu:} Cặp tin đăng sản phẩm đa phương thức $(p_1, p_2)$ gồm hình ảnh RGB và tiêu đề văn bản; các kiến trúc biểu diễn ảnh--văn bản (CLIP, Multilingual CLIP) và cơ chế hợp nhất thích nghi, hàm mất mát chống nhiễu nhãn.
+    \item \textbf{Phạm vi dữ liệu và thực nghiệm:} Huấn luyện và đánh giá chuyên sâu trên 25.860 cặp sản phẩm thuộc 222 danh mục từ Amazon Berkeley Objects \cite{bpiwowar2024abo} cùng 400 cặp sản phẩm tiếng Việt thuộc 5 ngành hàng thực tế từ Lazada Việt Nam 2024 \cite{trucmtnguyen2024lazada}. Toàn bộ quá trình trích xuất đặc trưng và huấn luyện được thực thi trên phần cứng cá nhân với GPU NVIDIA GeForce RTX 4050 (6 GB VRAM).
+\end{itemize}
+
+\section{Phương pháp tiếp cận và tổ chức thực hiện}
+\label{sec:phuongphap}
+
+Nhóm áp dụng phương pháp kết hợp giữa tổng quan lý thuyết và thực nghiệm có kiểm soát theo 5 giai đoạn nối tiếp: (1) Khảo sát bài toán và kiểm toán dữ liệu chống rò rỉ; (2) Thiết kế bộ mô phỏng nhiễu và trích xuất đặc trưng đa phương thức trên GPU; (3) Xây dựng chuỗi mô hình nền (Baselines) và kiến trúc đề xuất NAM-PM; (4) Chạy Stress-Test đa kịch bản, nghiên cứu cắt bỏ (Ablation Study), kiểm thử Lazada Việt Nam và phân tích lỗi; (5) Đóng gói ứng dụng Web Demo, tổng hợp báo cáo chuẩn LaTeX và tài liệu thuyết trình. Chi tiết tiến độ thực hiện và phân công của 4 thành viên Nhóm 14 được tổng kết đầy đủ tại \cref{app:hyperparams}.
+
+\section{Cấu trúc của báo cáo}
+\label{sec:cautruc}
+
+Phần nội dung chính của báo cáo được tổ chức thành 5 chương và 3 phụ lục:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{\cref{chap:tongquan} -- Tổng quan về đề tài:} Giới thiệu bối cảnh TMĐT, các thách thức nhiễu dữ liệu, mục tiêu, phạm vi và phương pháp tiếp cận.
+    \item \textbf{\cref{chap:cossolythuyet} -- Cơ sở lý thuyết và công nghệ:} Trình bày hình thức hóa bài toán, không gian biểu diễn CLIP đa ngôn ngữ, hợp nhất có cổng và học máy bền vững với nhiễu nhãn.
+    \item \textbf{\cref{chap:thietke} -- Phân tích và thiết kế mô hình NAM-PM và ứng dụng:} Trình bày chi tiết sơ đồ kiến trúc, 12 tín hiệu chất lượng nội tại, cơ chế QCA-Gate, hàm mất mát NAM-Loss và thiết kế giao diện Demo Shopee/Lazada.
+    \item \textbf{\cref{chap:trienkhai} -- Triển khai và thực nghiệm:} Trình bày môi trường phần cứng, kiểm toán dữ liệu, mã nguồn lõi, các bảng kết quả thực nghiệm trên ABO và Lazada Việt Nam 2024, phân tích lỗi và Case Studies.
+    \item \textbf{\cref{chap:ketluan} -- Đánh giá và kết luận:} Tổng kết đóng góp đạt được, chỉ ra hạn chế còn tồn tại và đề xuất hướng phát triển tiếp theo.
+\end{itemize}

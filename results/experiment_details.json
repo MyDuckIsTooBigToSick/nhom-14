@@ -1,0 +1,589 @@
+{
+  "device": "cuda",
+  "training_histories": {
+    "M4_Naive_Fusion": [
+      {
+        "epoch": 1,
+        "train_loss": 0.26391,
+        "val_clean_f1": 0.9455,
+        "val_clean_auc": 0.9847,
+        "val_mixed_f1": 0.9455
+      },
+      {
+        "epoch": 2,
+        "train_loss": 0.14747,
+        "val_clean_f1": 0.9467,
+        "val_clean_auc": 0.9866,
+        "val_mixed_f1": 0.9467
+      },
+      {
+        "epoch": 3,
+        "train_loss": 0.12941,
+        "val_clean_f1": 0.931,
+        "val_clean_auc": 0.9866,
+        "val_mixed_f1": 0.931
+      },
+      {
+        "epoch": 4,
+        "train_loss": 0.12401,
+        "val_clean_f1": 0.9441,
+        "val_clean_auc": 0.9878,
+        "val_mixed_f1": 0.9441
+      },
+      {
+        "epoch": 5,
+        "train_loss": 0.10733,
+        "val_clean_f1": 0.9377,
+        "val_clean_auc": 0.9879,
+        "val_mixed_f1": 0.9377
+      },
+      {
+        "epoch": 6,
+        "train_loss": 0.10116,
+        "val_clean_f1": 0.9466,
+        "val_clean_auc": 0.9883,
+        "val_mixed_f1": 0.9466
+      },
+      {
+        "epoch": 7,
+        "train_loss": 0.10411,
+        "val_clean_f1": 0.9305,
+        "val_clean_auc": 0.9887,
+        "val_mixed_f1": 0.9305
+      },
+      {
+        "epoch": 8,
+        "train_loss": 0.08047,
+        "val_clean_f1": 0.9488,
+        "val_clean_auc": 0.9885,
+        "val_mixed_f1": 0.9488
+      },
+      {
+        "epoch": 9,
+        "train_loss": 0.07179,
+        "val_clean_f1": 0.9488,
+        "val_clean_auc": 0.9882,
+        "val_mixed_f1": 0.9488
+      },
+      {
+        "epoch": 10,
+        "train_loss": 0.07545,
+        "val_clean_f1": 0.9481,
+        "val_clean_auc": 0.9886,
+        "val_mixed_f1": 0.9481
+      },
+      {
+        "epoch": 11,
+        "train_loss": 0.07461,
+        "val_clean_f1": 0.9367,
+        "val_clean_auc": 0.9883,
+        "val_mixed_f1": 0.9367
+      },
+      {
+        "epoch": 12,
+        "train_loss": 0.06827,
+        "val_clean_f1": 0.9498,
+        "val_clean_auc": 0.9881,
+        "val_mixed_f1": 0.9498
+      },
+      {
+        "epoch": 13,
+        "train_loss": 0.0413,
+        "val_clean_f1": 0.951,
+        "val_clean_auc": 0.9864,
+        "val_mixed_f1": 0.951
+      },
+      {
+        "epoch": 14,
+        "train_loss": 0.03701,
+        "val_clean_f1": 0.9403,
+        "val_clean_auc": 0.9878,
+        "val_mixed_f1": 0.9403
+      },
+      {
+        "epoch": 15,
+        "train_loss": 0.02438,
+        "val_clean_f1": 0.9468,
+        "val_clean_auc": 0.9863,
+        "val_mixed_f1": 0.9468
+      },
+      {
+        "epoch": 16,
+        "train_loss": 0.01789,
+        "val_clean_f1": 0.9385,
+        "val_clean_auc": 0.9882,
+        "val_mixed_f1": 0.9385
+      },
+      {
+        "epoch": 17,
+        "train_loss": 0.01582,
+        "val_clean_f1": 0.9484,
+        "val_clean_auc": 0.9867,
+        "val_mixed_f1": 0.9484
+      },
+      {
+        "epoch": 18,
+        "train_loss": 0.01099,
+        "val_clean_f1": 0.9503,
+        "val_clean_auc": 0.9868,
+        "val_mixed_f1": 0.9503
+      },
+      {
+        "epoch": 19,
+        "train_loss": 0.00995,
+        "val_clean_f1": 0.9512,
+        "val_clean_auc": 0.987,
+        "val_mixed_f1": 0.9512
+      },
+      {
+        "epoch": 20,
+        "train_loss": 0.00703,
+        "val_clean_f1": 0.9483,
+        "val_clean_auc": 0.9869,
+        "val_mixed_f1": 0.9483
+      },
+      {
+        "epoch": 21,
+        "train_loss": 0.00625,
+        "val_clean_f1": 0.9476,
+        "val_clean_auc": 0.9867,
+        "val_mixed_f1": 0.9476
+      },
+      {
+        "epoch": 22,
+        "train_loss": 0.00588,
+        "val_clean_f1": 0.9496,
+        "val_clean_auc": 0.9869,
+        "val_mixed_f1": 0.9496
+      },
+      {
+        "epoch": 23,
+        "train_loss": 0.00393,
+        "val_clean_f1": 0.9475,
+        "val_clean_auc": 0.987,
+        "val_mixed_f1": 0.9475
+      },
+      {
+        "epoch": 24,
+        "train_loss": 0.00423,
+        "val_clean_f1": 0.9476,
+        "val_clean_auc": 0.9869,
+        "val_mixed_f1": 0.9476
+      },
+      {
+        "epoch": 25,
+        "train_loss": 0.00358,
+        "val_clean_f1": 0.9475,
+        "val_clean_auc": 0.987,
+        "val_mixed_f1": 0.9475
+      }
+    ],
+    "M7_NAM_PM_Full": [
+      {
+        "epoch": 1,
+        "train_loss": 0.53417,
+        "val_clean_f1": 0.942,
+        "val_clean_auc": 0.9847,
+        "val_mixed_f1": 0.9161
+      },
+      {
+        "epoch": 2,
+        "train_loss": 0.32544,
+        "val_clean_f1": 0.9354,
+        "val_clean_auc": 0.9888,
+        "val_mixed_f1": 0.9213
+      },
+      {
+        "epoch": 3,
+        "train_loss": 0.29911,
+        "val_clean_f1": 0.9502,
+        "val_clean_auc": 0.9885,
+        "val_mixed_f1": 0.9156
+      },
+      {
+        "epoch": 4,
+        "train_loss": 0.28177,
+        "val_clean_f1": 0.9517,
+        "val_clean_auc": 0.991,
+        "val_mixed_f1": 0.9396
+      },
+      {
+        "epoch": 5,
+        "train_loss": 0.10969,
+        "val_clean_f1": 0.9527,
+        "val_clean_auc": 0.9892,
+        "val_mixed_f1": 0.9403
+      },
+      {
+        "epoch": 6,
+        "train_loss": 0.10715,
+        "val_clean_f1": 0.9405,
+        "val_clean_auc": 0.9885,
+        "val_mixed_f1": 0.9294
+      },
+      {
+        "epoch": 7,
+        "train_loss": 0.10122,
+        "val_clean_f1": 0.9514,
+        "val_clean_auc": 0.9907,
+        "val_mixed_f1": 0.9379
+      },
+      {
+        "epoch": 8,
+        "train_loss": 0.1045,
+        "val_clean_f1": 0.9416,
+        "val_clean_auc": 0.9905,
+        "val_mixed_f1": 0.9073
+      },
+      {
+        "epoch": 9,
+        "train_loss": 0.09897,
+        "val_clean_f1": 0.9448,
+        "val_clean_auc": 0.99,
+        "val_mixed_f1": 0.9331
+      },
+      {
+        "epoch": 10,
+        "train_loss": 0.0936,
+        "val_clean_f1": 0.9563,
+        "val_clean_auc": 0.9912,
+        "val_mixed_f1": 0.9425
+      },
+      {
+        "epoch": 11,
+        "train_loss": 0.09227,
+        "val_clean_f1": 0.9489,
+        "val_clean_auc": 0.9906,
+        "val_mixed_f1": 0.9348
+      },
+      {
+        "epoch": 12,
+        "train_loss": 0.08827,
+        "val_clean_f1": 0.9486,
+        "val_clean_auc": 0.9905,
+        "val_mixed_f1": 0.9369
+      },
+      {
+        "epoch": 13,
+        "train_loss": 0.08685,
+        "val_clean_f1": 0.9542,
+        "val_clean_auc": 0.9918,
+        "val_mixed_f1": 0.937
+      },
+      {
+        "epoch": 14,
+        "train_loss": 0.08237,
+        "val_clean_f1": 0.9526,
+        "val_clean_auc": 0.9915,
+        "val_mixed_f1": 0.9396
+      },
+      {
+        "epoch": 15,
+        "train_loss": 0.07945,
+        "val_clean_f1": 0.9489,
+        "val_clean_auc": 0.9919,
+        "val_mixed_f1": 0.9352
+      },
+      {
+        "epoch": 16,
+        "train_loss": 0.07815,
+        "val_clean_f1": 0.9552,
+        "val_clean_auc": 0.992,
+        "val_mixed_f1": 0.9423
+      },
+      {
+        "epoch": 17,
+        "train_loss": 0.07266,
+        "val_clean_f1": 0.9516,
+        "val_clean_auc": 0.9916,
+        "val_mixed_f1": 0.9385
+      },
+      {
+        "epoch": 18,
+        "train_loss": 0.06961,
+        "val_clean_f1": 0.9553,
+        "val_clean_auc": 0.9916,
+        "val_mixed_f1": 0.9416
+      },
+      {
+        "epoch": 19,
+        "train_loss": 0.0654,
+        "val_clean_f1": 0.9569,
+        "val_clean_auc": 0.9924,
+        "val_mixed_f1": 0.9434
+      },
+      {
+        "epoch": 20,
+        "train_loss": 0.06322,
+        "val_clean_f1": 0.9551,
+        "val_clean_auc": 0.9918,
+        "val_mixed_f1": 0.9441
+      },
+      {
+        "epoch": 21,
+        "train_loss": 0.06065,
+        "val_clean_f1": 0.9565,
+        "val_clean_auc": 0.9917,
+        "val_mixed_f1": 0.9437
+      },
+      {
+        "epoch": 22,
+        "train_loss": 0.05858,
+        "val_clean_f1": 0.9528,
+        "val_clean_auc": 0.9916,
+        "val_mixed_f1": 0.9396
+      },
+      {
+        "epoch": 23,
+        "train_loss": 0.05748,
+        "val_clean_f1": 0.954,
+        "val_clean_auc": 0.9917,
+        "val_mixed_f1": 0.9417
+      },
+      {
+        "epoch": 24,
+        "train_loss": 0.05671,
+        "val_clean_f1": 0.9549,
+        "val_clean_auc": 0.9919,
+        "val_mixed_f1": 0.944
+      },
+      {
+        "epoch": 25,
+        "train_loss": 0.05524,
+        "val_clean_f1": 0.9528,
+        "val_clean_auc": 0.9918,
+        "val_mixed_f1": 0.9418
+      }
+    ]
+  },
+  "confusion_matrices": {
+    "naive_clean": [
+      [
+        3646,
+        260
+      ],
+      [
+        112,
+        3794
+      ]
+    ],
+    "nampm_clean": [
+      [
+        3683,
+        223
+      ],
+      [
+        62,
+        3844
+      ]
+    ],
+    "naive_30mix": [
+      [
+        3548,
+        358
+      ],
+      [
+        346,
+        3560
+      ]
+    ],
+    "nampm_30mix": [
+      [
+        3651,
+        255
+      ],
+      [
+        120,
+        3786
+      ]
+    ]
+  },
+  "calibration_curves": {
+    "M2_Text_Only": {
+      "frac_pos": [
+        0.027914614121510674,
+        0.3953488372093023,
+        0.5161290322580645,
+        0.5185185185185185,
+        0.4444444444444444,
+        0.48484848484848486,
+        0.5,
+        0.6511627906976745,
+        0.77,
+        0.944240837696335
+      ],
+      "mean_pred": [
+        0.0016311249427634893,
+        0.14400264846031055,
+        0.24125746084797767,
+        0.3494800296094682,
+        0.4528371813120665,
+        0.5517344763784697,
+        0.6520261606749367,
+        0.7432625972947409,
+        0.8558651220798492,
+        0.9926169347076516
+      ]
+    },
+    "M3_Image_Only": {
+      "frac_pos": [
+        0.09240121580547113,
+        0.3783783783783784,
+        0.37209302325581395,
+        0.422680412371134,
+        0.45454545454545453,
+        0.5288461538461539,
+        0.6055045871559633,
+        0.5732484076433121,
+        0.6297872340425532,
+        0.890579286132241
+      ],
+      "mean_pred": [
+        0.008366654549700939,
+        0.1421794939282778,
+        0.2505965864704561,
+        0.343751809031693,
+        0.45395897701382637,
+        0.5507389530539513,
+        0.6545148852768294,
+        0.74900794446848,
+        0.8564672749093238,
+        0.9883238673035759
+      ]
+    },
+    "M4_Naive_Fusion": {
+      "frac_pos": [
+        0.08176100628930817,
+        0.4230769230769231,
+        0.4444444444444444,
+        0.38461538461538464,
+        0.5217391304347826,
+        0.47058823529411764,
+        0.7727272727272727,
+        0.46808510638297873,
+        0.62,
+        0.9282836422240129
+      ],
+      "mean_pred": [
+        0.001816410477248852,
+        0.14043222052546647,
+        0.2440281187494596,
+        0.35718252337895906,
+        0.4505266352840092,
+        0.5495608133428237,
+        0.6441566754471172,
+        0.756439079629614,
+        0.8556490063667297,
+        0.9972540007750578
+      ]
+    },
+    "M7_NAM_PM_Full": {
+      "frac_pos": [
+        0.023312550826782324,
+        0.375,
+        0.47058823529411764,
+        0.625,
+        0.4166666666666667,
+        0.3076923076923077,
+        0.2727272727272727,
+        0.5172413793103449,
+        0.6388888888888888,
+        0.945665908516553
+      ],
+      "mean_pred": [
+        0.0018202422218429749,
+        0.14253817945718766,
+        0.25261452092843895,
+        0.3399835377931595,
+        0.44756317635377246,
+        0.5677796556399419,
+        0.6640259406783364,
+        0.7507432226476998,
+        0.8565935028923882,
+        0.995781986753176
+      ]
+    }
+  },
+  "case_studies": [
+    {
+      "case_type": "image_banner_recovery",
+      "pair_index": 125,
+      "left_item_id": "B07T9478XT",
+      "left_image_id": "71Ka80Y5YPL",
+      "right_item_id": "B07SZGKZFZ",
+      "right_image_id": "71+mpoDLDsL",
+      "left_text": "Amazon Brand - Solimo Designer Autumn Leaf 3D Printed Hard Back Case Mobile Cover for Micromax Canvas Nitro 4G E455 — Amazon Brand - Solimo — Others",
+      "right_text": "Hard Back Case Mobile Cover for Xiaomi Redmi Note Others",
+      "product_type": "CELLULAR_PHONE_CASE",
+      "hardness": "same_type_same_brand",
+      "true_label": 0,
+      "naive_prob": 0.9996,
+      "naive_pred": 1,
+      "nampm_prob": 0.0011,
+      "nampm_pred": 0,
+      "g_img": 0.0797,
+      "g_txt": 0.9203,
+      "note": "Ảnh sản phẩm bị che bởi banner khuyến mãi; NAM-PM tự hạ trọng số nhánh ảnh và dựa vào văn bản để dự đoán đúng."
+    },
+    {
+      "case_type": "text_spam_recovery",
+      "pair_index": 122,
+      "left_item_id": "B074H6MBS4",
+      "left_image_id": "81K+v2+hlvL",
+      "right_item_id": "B074H6MBS4",
+      "right_image_id": "81l4R00ZFwL",
+      "left_text": "365 Everyday Value, Organic Vanilla Wafers, 9 oz — 365 Everyday Value",
+      "right_text": "Organic Vanilla Wafers, 9",
+      "product_type": "COOKIE",
+      "hardness": "same_listing",
+      "true_label": 1,
+      "naive_prob": 0.0002,
+      "naive_pred": 0,
+      "nampm_prob": 0.9996,
+      "nampm_pred": 1,
+      "g_img": 0.7513,
+      "g_txt": 0.2487,
+      "note": "Tiêu đề bị nhồi từ khóa spam TMĐT; NAM-PM tự tăng trọng số nhánh ảnh và dự đoán chính xác."
+    },
+    {
+      "case_type": "hard_negative_discrimination",
+      "pair_index": 187,
+      "left_item_id": "B002VPE1PW",
+      "left_image_id": "71LZGTx9bjL",
+      "right_item_id": "B003Y74AWU",
+      "right_image_id": "91zbNhmtkdL",
+      "left_text": "AmazonBasics Sleeve for Netbooks and Tablets up to 10\" Including Apple iPad, Apple iPad 2 (Black) — AmazonBasics — Black",
+      "right_text": "Flip Book Jacket/Folio for Apple iPad 1",
+      "product_type": "CARRYING_CASE_OR_BAG",
+      "hardness": "same_type_same_brand",
+      "true_label": 0,
+      "naive_prob": 0.9953,
+      "naive_pred": 1,
+      "nampm_prob": 0.0064,
+      "nampm_pred": 0,
+      "g_img": 0.3518,
+      "g_txt": 0.6482,
+      "note": "Cặp phủ định khó (cùng thương hiệu, cùng loại sản phẩm); NAM-PM phân biệt đúng nhờ kết hợp cả hai phương thức."
+    },
+    {
+      "case_type": "failure_mode_analysis",
+      "pair_index": 76,
+      "left_item_id": "B081SGQ1CH",
+      "left_image_id": "81rl9PxhwAL",
+      "right_item_id": "B081SGQ1CM",
+      "right_image_id": "71n2rS7S0OL",
+      "left_text": "Amazon Brand - Solimo Argan Oil Conditioner, 13 fl. Oz (Pack of 3) — Solimo",
+      "right_text": "Amazon Brand - Argan Oil Conditioner,",
+      "product_type": "CONDITIONER",
+      "hardness": "same_type_same_brand",
+      "true_label": 0,
+      "naive_prob": 0.9996,
+      "naive_pred": 1,
+      "nampm_prob": 0.9882,
+      "nampm_pred": 1,
+      "g_img": 0.3874,
+      "g_txt": 0.6126,
+      "note": "Trường hợp lỗi điển hình: góc chụp khác biệt lớn hoặc biến thể gần giống hệt nhau gây nhầm lẫn cho cả hai mô hình."
+    }
+  ]
+}

@@ -1,0 +1,153 @@
+================================================================================
+  HƯỚNG DẪN DỰ ÁN MÔN HỌC MÁY — NHÓM 14
+  Đề tài: Nghiên cứu mô hình đối khớp sản phẩm đa phương thức thích nghi
+          với nhiễu dữ liệu trong thương mại điện tử (NAM-PM)
+================================================================================
+
+THÀNH VIÊN NHÓM 14:
+  1. Lê Thanh An       - MSV: DTC235200003
+  2. Dương Công Lực    - MSV: DTC235200479
+  3. Lê Mạnh Thắng     - MSV: DTC235200866
+  4. Nguyễn Tuấn Vũ    - MSV: DTC235200996
+
+--------------------------------------------------------------------------------
+1. TỔNG QUAN BÀI TOÁN & KIẾN TRÚC ĐỀ XUẤT (NAM-PM)
+--------------------------------------------------------------------------------
+- Mục tiêu: Cho 2 tin đăng sản phẩm TMĐT gồm (Ảnh + Tiêu đề), dự đoán xem
+  hai tin đăng có cùng bán MỘT sản phẩm thực tế hay không (1 = Khớp, 0 = Khác),
+  đặc biệt trong điều kiện dữ liệu thực tế có nhiều nhiễu trên Shopee/Lazada:
+    * Nhiễu hình ảnh: banner khuyến mãi (FREESHIP XTRA, LAZMALL, SALE 50%),
+      ảnh mờ/nhiễu cảm biến, ảnh bị che khuất, hoặc mất ảnh.
+    * Nhiễu văn bản: nhồi từ khóa SEO (spam), sai chính tả, mất từ, thiếu tiêu đề.
+    * Nhiễu nhãn huấn luyện: 10% - 30% nhãn tập Train bị gán sai.
+
+- Điểm mới của mô hình đề xuất NAM-PM (Noise-Adaptive Multimodal Product Matching):
+    (1) Khối tín hiệu chất lượng nội tại (không cần nhãn): tự đo độ nét ảnh,
+        độ bão hòa viền banner, cờ ảnh phẳng, độ dài chữ, tỷ lệ spam SEO...
+    (2) Ba nhánh tương tác: Nhánh Ảnh + Nhánh Văn bản + Nhánh Cầu nối Liên phương
+        thức (Cross-Modal Bridge) khai thác không gian ngữ nghĩa chung CLIP.
+    (3) Bộ cổng thích nghi QCA-Gate: tự động tính cặp trọng số tin cậy (g_img, g_txt)
+        với g_img + g_txt = 1. Khi ảnh có banner/mờ -> tự hạ g_img, đẩy g_txt lên;
+        khi tiêu đề bị spam/mất chữ -> tự đẩy g_img lên tới 71% - 92%.
+    (4) Huấn luyện chịu nhiễu: Noise-Augmented Modality Dropout + hàm mất mát
+        Symmetric Cross-Entropy (SCE) kết hợp Warmup Confidence Re-weighting.
+
+--------------------------------------------------------------------------------
+2. NGUỒN TẬP DỮ LIỆU HUẤN LUYỆN & KIỂM THỬ (TRONG THƯ MỤC data/)
+--------------------------------------------------------------------------------
+Dự án sử dụng 2 bộ dữ liệu TMĐT đa phương thức công khai, có thực:
+
+(A) Tập huấn luyện & benchmark chính — Amazon Berkeley Objects (ABO):
+    - Nguồn chuẩn: https://huggingface.co/datasets/bpiwowar/abo-matching (CC BY 4.0)
+    - Quy mô đã kiểm toán & chia tách nghiêm ngặt (0% trùng mã sản phẩm item_id):
+        * data/pairs_train.parquet : 16.000 cặp huấn luyện (11.291 sản phẩm, 50% khớp)
+        * data/pairs_val.parquet   :  2.048 cặp kiểm định (2.332 sản phẩm, 50% khớp)
+        * data/pairs_test.parquet  :  7.812 cặp kiểm thử chuẩn (3.906 sản phẩm, 50% khớp)
+        * data/mau_tap_huan_luyen_100dong.csv : 100 dòng mẫu mở trực tiếp bằng Excel
+        * data/test_sample_images/ : 767 ảnh sản phẩm mẫu phục vụ trực quan Case Study
+        * data/eda_summary.json    : Thống kê kiểm toán dữ liệu & danh mục ngành hàng
+        * data/cache/ (có trong gói Full): Vector CLIP ViT-B/32 đã trích xuất sẵn
+          cho cả ảnh/chữ sạch và ảnh/chữ tiêm nhiễu thật -> train lại cực nhanh!
+    - Ý nghĩa các cột trong file pairs_*.parquet:
+        * left_item_id, right_item_id   : Mã sản phẩm trái / phải
+        * left_image_id, right_image_id : Mã ảnh trái / phải
+        * left_text, right_text         : Tiêu đề sản phẩm trái / phải
+        * label                         : Nhãn thực (1 = Cùng sản phẩm, 0 = Khác)
+        * hardness                      : Độ khó (same_listing, same_type_same_brand,
+                                          same_type, random)
+        * product_type                  : Danh mục sản phẩm (giày, ốp điện thoại, ...)
+
+(B) Tập kiểm thử thực tế sàn Việt Nam — Lazada Việt Nam (2024):
+    - Nguồn chuẩn: https://huggingface.co/datasets/trucmtnguyen/multimodal-product-reviews-lazada
+    - Dữ liệu trong gói:
+        * data/vn_lazada/vn_lazada_pairs.parquet (và bản .csv mở bằng Excel):
+          400 cặp đối khớp (200 cặp khớp + 200 cặp phủ định cùng ngành hàng) từ
+          200 sản phẩm thật của Lazada VN thuộc 5 ngành hàng (Điện tử, Thời trang,
+          Sức khỏe & Sắc đẹp, Nhà cửa & Đời sống, Mẹ & Bé).
+        * data/vn_lazada/images/ : Toàn bộ ảnh sản phẩm thật tải từ Lazada VN.
+    - Xử lý tiếng Việt: Kết hợp nhánh ảnh CLIP ViT-B/32 với bộ mã hóa văn bản
+      đa ngôn ngữ `sentence-transformers/clip-ViT-B-32-multilingual-v1`.
+
+--------------------------------------------------------------------------------
+3. CẤU TRÚC MÃ NGUỒN & TÁC DỤNG TỪNG FILE
+--------------------------------------------------------------------------------
+- src/config.py            : Đường dẫn, hạt giống ngẫu nhiên (SEED=42), siêu tham số.
+- src/data_prep.py         : Tải ABO từ HuggingFace, kiểm toán dữ liệu khuyết,
+                             loại bỏ 33 sản phẩm trùng để đảm bảo 0% rò rỉ dữ liệu.
+- src/noise_engine.py      : Bộ hàm tiêm nhiễu TMĐT thực tế (Blur, Banner Shopee/LazMall,
+                             Occlusion, Missing Image, Word Drop, Typo, SEO Spam Anh/Việt,
+                             Label Noise) và tính 6 chỉ số chất lượng ảnh + 6 chỉ số chữ.
+- src/feature_extractor.py : Trích xuất đặc trưng CLIP ViT-B/32 trên GPU cho toàn bộ
+                             dữ liệu sạch & dữ liệu nhiễu rồi lưu vào data/cache/.
+- src/models.py            : Định nghĩa đầy đủ các kiến trúc: UnimodalMatcher,
+                             NaiveMultimodalMatcher, NAMPM (QCA-Gate + Cross-Modal Bridge)
+                             và hàm mất mát NoiseRobustLoss (SCE + Confidence Re-weighting).
+- src/train_and_eval.py    : Huấn luyện 8 mô hình (từ TF-IDF+LogReg đến NAM-PM Full),
+                             tính Bootstrap 95% CI, chạy Stress-Test nhiễu đầu vào 0%-50%,
+                             nhiễu nhãn 0%-30%, phân tích lát cắt theo độ khó & Case Study.
+- src/eval_vn_lazada.py    : Tải và đánh giá Zero-Shot trên 400 cặp Lazada Việt Nam 2024.
+- src/visualize.py         : Sinh toàn bộ 9 biểu đồ chất lượng cao 300 DPI vào figures/.
+- src/demo_app.py          : Ứng dụng Web Demo Gradio (3 Tab: Test Shopee/Lazada,
+                             Xem 9 biểu đồ & Tải Báo cáo, Góp ý thành viên Nhóm 14).
+- generate_report.py       : Tự động đọc toàn bộ CSV/JSON thực nghiệm + 9 hình để xuất
+                             báo cáo hoàn chỉnh dạng Word (.docx) và Markdown (.md).
+- Mo_Demo_Nhom14.bat       : File chạy nhanh Web Demo bằng 1 cú nhấp đúp trên Windows.
+
+--------------------------------------------------------------------------------
+4. CÁC THƯ MỤC BÁO CÁO, SLIDE THUYẾT TRÌNH & KẾT QUẢ SẴN DÙNG
+--------------------------------------------------------------------------------
+- report_latex/main.pdf        : Báo cáo học phần chuẩn form LaTeX Khoa CNTT - ICTU
+                                 (đã biên dịch sẵn, 0 lỗi) + mã nguồn main.tex sẵn
+                                 tải lên Overleaf (chọn Compiler = XeLaTeX).
+- presentation/ThuyetTrinh_Nhom14_NAM_PM.pptx :
+                                 16 Slide thuyết trình dựng trực tiếp trên phông
+                                 mẫu ICTU chính thức (Phông pp-ictu.pptx), có sẵn
+                                 Speaker Notes cho từng slide.
+- presentation/Kich_ban_Thuyet_trinh_va_QA.docx (và .md) :
+                                 Kịch bản thuyết trình chi tiết (phân vai 4 thành
+                                 viên + kịch bản Demo trực tiếp + 10 câu hỏi Q&A).
+- report/Bao_cao_Duyet_Tien_Do_Nhom14.docx (và .md) :
+                                 Báo cáo duyệt tiến độ cụ thể 5 giai đoạn (100%),
+                                 minh chứng thực tế và bảng phân công Nhóm 14.
+- report/Bao_cao_Nhom14.docx   : Báo cáo bản Word (.docx) & Markdown (.md).
+- figures/                     : Sơ đồ kiến trúc NAM-PM & 9 hình biểu đồ 300 DPI.
+- results/*.csv, *.json        : Toàn bộ bảng số liệu thực nghiệm thật.
+- checkpoints/*.pt             : Trọng số các mô hình đã huấn luyện sẵn trên RTX 4050.
+
+--------------------------------------------------------------------------------
+5. HƯỚNG DẪN CÀI ĐẶT & CHẠY TRÊN MÁY THÀNH VIÊN KHÁC (WINDOWS)
+--------------------------------------------------------------------------------
+Yêu cầu: Python 3.10+ (khuyến nghị có GPU NVIDIA CUDA, hoặc chạy CPU vẫn mở Demo được).
+
+Bước 1 — Giải nén file ZIP và mở PowerShell tại thư mục dự án, tạo môi trường ảo:
+    python -m venv .venv
+    .\.venv\Scripts\pip.exe install -r requirements.txt
+
+Bước 2 — Mở Web Demo kiểm tra trực tiếp sản phẩm Shopee / Lazada (không cần train lại):
+    .\.venv\Scripts\python.exe -m src.demo_app
+    (Hoặc nhấp đúp file Mo_Demo_Nhom14.bat -> mở http://127.0.0.1:7860)
+
+Bước 3 — Nếu muốn tự huấn luyện & tái lập lại toàn bộ kết quả thực nghiệm:
+    * Nếu dùng gói Full (đã có sẵn data/cache/): chạy thẳng từ Bước 3b!
+    * Nếu dùng gói Gọn nhẹ: chạy từ Bước 3a để tự tải ABO & trích xuất đặc trưng CLIP:
+      (3a) .\.venv\Scripts\python.exe -m src.feature_extractor
+      (3b) .\.venv\Scripts\python.exe -m src.train_and_eval
+      (3c) .\.venv\Scripts\python.exe -m src.eval_vn_lazada
+      (3d) .\.venv\Scripts\python.exe -m src.visualize
+      (3e) .\.venv\Scripts\python.exe generate_report.py
+
+--------------------------------------------------------------------------------
+6. TÓM TẮT KẾT QUẢ THỰC NGHIỆM NỔI BẬT (ĐỂ THUYẾT TRÌNH)
+--------------------------------------------------------------------------------
+- Tập chuẩn ABO (7.812 cặp sạch): NAM-PM đạt F1 = 0.9643 (AUC = 0.9926),
+  vượt Text-Only (0.9436), Image-Only (0.8584) và Naive Fusion (0.9533).
+- Nhiễu hỗn hợp đa phương thức 50%: NAM-PM giữ F1 = 0.9458 vs Naive 0.8835 (+6.23%).
+- Nhiễu Ảnh Banner KM (100%): QCA-Gate tự hạ trọng số ảnh còn 17.4%, đẩy chữ 82.6%
+  -> NAM-PM đạt F1 = 0.9511 (+4.25% so với Naive).
+- Nhiễu Chữ Spam SEO (100%): QCA-Gate đẩy trọng số ảnh lên 71.0% -> F1 = 0.8925
+  (+30.02% so với Naive Fusion 0.5922).
+- Nhiễu Chữ Mất tiêu đề (100%): QCA-Gate đẩy ảnh lên 91.7% -> F1 = 0.8748 (+27.32%).
+- Nhiễu nhãn Train 30% + Test nhiễu 30%: NAM-PM (SCE) đạt F1 = 0.9233 vs Naive 0.8886.
+- Zero-Shot Lazada Việt Nam 2024: NAM-PM đạt F1 = 0.7573 (sạch, +7.24% vs Naive)
+  và F1 = 0.7727 khi tiêu đề bị Spam SEO tiếng Việt (+10.72% vs Naive).
+================================================================================

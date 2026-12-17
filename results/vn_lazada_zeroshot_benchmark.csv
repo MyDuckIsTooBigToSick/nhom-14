@@ -1,0 +1,22 @@
+scenario,scenario_label,model,f1,accuracy,roc_auc,mean_g_img,mean_g_txt
+vn_clean,Lazada VN Sạch (Zero-shot),M4_Naive_Fusion,0.684931506849315,0.54,0.45862499999999995,0.5,0.5
+vn_clean,Lazada VN Sạch (Zero-shot),M4b_Naive_Fusion_NoiseAug,0.7312614259597806,0.6325,0.9206749999999999,0.5,0.5
+vn_clean,Lazada VN Sạch (Zero-shot),M7_NAM_PM_Full,0.7572815533980582,0.6875,0.9099499999999999,0.4178846478462219,0.5821153521537781
+vn_img_banner,Lazada VN + Banner Shopee/LazMall (100%),M4_Naive_Fusion,0.6711409395973155,0.51,0.49605,0.5,0.5
+vn_img_banner,Lazada VN + Banner Shopee/LazMall (100%),M4b_Naive_Fusion_NoiseAug,0.7155635062611807,0.6025,0.960975,0.5,0.5
+vn_img_banner,Lazada VN + Banner Shopee/LazMall (100%),M7_NAM_PM_Full,0.7007042253521126,0.575,0.927825,0.26422280073165894,0.7357771396636963
+vn_img_blur,Lazada VN + Ảnh mờ/nhiễu (100%),M4_Naive_Fusion,0.6722689075630253,0.5125,0.42438750000000003,0.5,0.5
+vn_img_blur,Lazada VN + Ảnh mờ/nhiễu (100%),M4b_Naive_Fusion_NoiseAug,0.7054673721340388,0.5825,0.95235,0.5,0.5
+vn_img_blur,Lazada VN + Ảnh mờ/nhiễu (100%),M7_NAM_PM_Full,0.7069271758436945,0.5875,0.9038375000000001,0.3075023591518402,0.6924976110458374
+vn_img_missing,Lazada VN + Mất ảnh (100%),M4_Naive_Fusion,0.667779632721202,0.5025,0.46172500000000005,0.5,0.5
+vn_img_missing,Lazada VN + Mất ảnh (100%),M4b_Naive_Fusion_NoiseAug,0.6980802792321117,0.5675,0.95175,0.5,0.5
+vn_img_missing,Lazada VN + Mất ảnh (100%),M7_NAM_PM_Full,0.690846286701209,0.5525,0.9466249999999999,0.15011823177337646,0.8498817682266235
+vn_txt_spam,Lazada VN + Spam SEO tiếng Việt (100%),M4_Naive_Fusion,0.6655112651646448,0.5175,0.45592499999999997,0.5,0.5
+vn_txt_spam,Lazada VN + Spam SEO tiếng Việt (100%),M4b_Naive_Fusion_NoiseAug,0.708256880733945,0.6025,0.693125,0.5,0.5
+vn_txt_spam,Lazada VN + Spam SEO tiếng Việt (100%),M7_NAM_PM_Full,0.7727272727272727,0.725,0.8442,0.6038520336151123,0.3961479961872101
+vn_txt_missing,Lazada VN + Thiếu tiêu đề tiếng Việt (100%),M4_Naive_Fusion,0.6493055555555556,0.495,0.4227,0.5,0.5
+vn_txt_missing,Lazada VN + Thiếu tiêu đề tiếng Việt (100%),M4b_Naive_Fusion_NoiseAug,0.676056338028169,0.5975,0.60615,0.5,0.5
+vn_txt_missing,Lazada VN + Thiếu tiêu đề tiếng Việt (100%),M7_NAM_PM_Full,0.7523364485981309,0.735,0.8145249999999999,0.8680986166000366,0.13190136849880219
+vn_mixed_50,Lazada VN + Nhiễu hỗn hợp TMĐT (50%),M4_Naive_Fusion,0.6837606837606838,0.5375,0.42947500000000005,0.5,0.5
+vn_mixed_50,Lazada VN + Nhiễu hỗn hợp TMĐT (50%),M4b_Naive_Fusion_NoiseAug,0.7272727272727273,0.625,0.8829,0.5,0.5
+vn_mixed_50,Lazada VN + Nhiễu hỗn hợp TMĐT (50%),M7_NAM_PM_Full,0.7485604606525912,0.6725,0.892775,0.41293448209762573,0.5870655179023743

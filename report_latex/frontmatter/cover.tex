@@ -1,0 +1,49 @@
+% ==============================================================================
+% FRONTMATTER: COVER.TEX
+% Trang bìa báo cáo học phần chuẩn Khoa CNTT - ICTU cho Nhóm 14 (4 thành viên).
+% ==============================================================================
+
+\begin{titlepage}
+
+\begin{center}
+    % Tên Đại học và Khoa
+    {\large\bfseries \MakeUppercase{\university}}\\[0.25cm]
+    {\large\bfseries \MakeUppercase{\faculty}}\\[0.35cm]
+    \rule{4.5cm}{0.6pt}
+
+    \vspace{0.6cm}
+    % Logo trường ICTU
+    \ifx\logopath\empty\relax\else
+        \includegraphics[width=3.0cm, keepaspectratio]{\logopath}\\[0.6cm]
+    \fi
+
+    % Loại báo cáo và tên Học phần
+    {\Large\bfseries \MakeUppercase{\reporttype}}\\[0.3cm]
+    {\large\bfseries HỌC PHẦN: \MakeUppercase{\course}}\\[0.9cm]
+
+    % Đề tài nghiên cứu
+    {\large\bfseries ĐỀ TÀI}\\[0.35cm]
+    {\LARGE\bfseries \reporttitle}\\[0.35cm]
+    \ifx\reportsubtitle\empty\relax\else
+        {\normalsize\itshape \reportsubtitle}\\[0.3cm]
+    \fi
+
+    \vfill
+
+    % Thông tin Giảng viên hướng dẫn và Nhóm sinh viên thực hiện
+    \begin{tabular}{p{5.2cm}l}
+        \textbf{Giảng viên hướng dẫn:} & \supervisor \\[0.35cm]
+        \textbf{Nhóm thực hiện:}       & \textbf{\groupname} \\[0.25cm]
+        \textbf{Thành viên nhóm:}      & 1. Lê Thanh An \quad\quad\;\; (MSV: \texttt{DTC235200003}) \\[0.15cm]
+                                       & 2. Dương Công Lực \quad\; (MSV: \texttt{DTC235200479}) \\[0.15cm]
+                                       & 3. Lê Mạnh Thắng \quad\;\; (MSV: \texttt{DTC235200866}) \\[0.15cm]
+                                       & 4. Nguyễn Tuấn Vũ \quad\; (MSV: \texttt{DTC235200996}) \\[0.35cm]
+        \textbf{Đơn vị:}               & \studentclass \\
+    \end{tabular}
+
+    \vspace{1.2cm}
+    % Địa điểm và năm thực hiện
+    {\normalsize\bfseries \location, \reportyear}
+\end{center}
+
+\end{titlepage}

@@ -1,0 +1,102 @@
+% ==============================================================================
+% CHƯƠNG 3: PHÂN TÍCH VÀ THIẾT KẾ MÔ HÌNH NAM-PM VÀ ỨNG DỤNG
+% ==============================================================================
+
+\chapter{PHÂN TÍCH VÀ THIẾT KẾ MÔ HÌNH NAM-PM VÀ ỨNG DỤNG}
+\label{chap:thietke}
+
+\section{Phân tích yêu cầu bài toán và hệ thống}
+\label{sec:yeucau}
+
+Hệ thống đối khớp sản phẩm đa phương thức thích nghi với nhiễu được thiết kế nhằm đáp ứng đồng thời yêu cầu học thuật và yêu cầu ứng dụng thực tế trên các sàn TMĐT Việt Nam (Shopee, Lazada):
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Yêu cầu chức năng:}
+    \begin{itemize}
+        \item Nhận đầu vào hai tin đăng sản phẩm (2 hình ảnh + 2 tiêu đề tiếng Việt hoặc tiếng Anh) và trả về xác suất khớp, kết luận phân lớp và \textbf{trọng số tin cậy thích nghi} $(g_{\text{img}}, g_{\text{txt}})$ có khả năng giải thích trực quan.
+        \item Chống chịu ổn định trước 4 dạng nhiễu TMĐT thực tế: nhiễu hình ảnh (banner khuyến mãi, mờ, che khuất, mất ảnh), nhiễu văn bản (mất từ, sai chính tả, spam SEO, thiếu tiêu đề), lệch pha đa phương thức và nhiễu nhãn huấn luyện.
+        \item Hỗ trợ mô-đun mô phỏng nhiễu trực tiếp trên giao diện Demo để kiểm chứng hành vi thích nghi theo thời gian thực.
+    \end{itemize}
+    \item \textbf{Yêu cầu phi chức năng:}
+    \begin{itemize}
+        \item Tốc độ suy luận mạng đối khớp nhanh (dưới $1\text{ ms}$/cặp trên vector đặc trưng) và triển khai gọn nhẹ ($\approx 1{,}13$ triệu tham số huấn luyện), chạy tốt trên GPU phổ thông 6 GB VRAM.
+        \item Quy trình huấn luyện và đánh giá minh bạch, đảm bảo tuyệt đối không rò rỉ dữ liệu giữa các tập và có khả năng tái lập.
+    \end{itemize}
+\end{enumerate}
+
+\section{Kiến trúc tổng thể mô hình NAM-PM}
+\label{sec:kientruc_hethong}
+
+Nhóm đề xuất kiến trúc \textbf{NAM-PM (Noise-Adaptive Multimodal Product Matching)} minh họa trong \cref{fig:nampm_arch}. Khác với kiến trúc ghép nối tĩnh, NAM-PM tách biệt quá trình mã hóa tương tác theo từng phương thức, bổ sung nhánh cầu nối liên phương thức và điều tiết toàn bộ luồng thông tin qua bộ cổng thích nghi \textbf{QCA-Gate}.
+
+\insertfigure[width=0.98\linewidth]{figures/chapter3/nampm_architecture.png}{Sơ đồ kiến trúc tổng thể mô hình đề xuất NAM-PM (QCA-Gate, Cross-Modal Bridge và NAM-Loss)}{fig:nampm_arch}
+
+Theo \cref{fig:nampm_arch}, mỗi cặp tin đăng $(I_1, T_1)$ và $(I_2, T_2)$ đi qua bốn khối chức năng nối tiếp: (1) Khối trích xuất biểu diễn CLIP và tín hiệu chất lượng nội tại không nhãn; (2) Ba nhánh mã hóa tương tác chuyên biệt (Ảnh, Văn bản và Cầu nối liên phương thức); (3) Khối cổng thích nghi QCA-Gate kết hợp hợp nhất phần dư; và (4) Cơ chế huấn luyện chịu nhiễu NAM-Loss + Modality Dropout.
+
+\section{Thiết kế chi tiết các khối cốt lõi của NAM-PM}
+\label{sec:thietke_pipeline}
+
+\subsection{Trích xuất 12 tín hiệu chất lượng nội tại không cần nhãn}
+Để mạng cổng có thể phân biệt chính xác \textit{phương thức nào đang bị nhiễu} ngay tại thời điểm suy luận (khi không có nhãn thực), nhóm thiết kế hai vector tín hiệu chất lượng gọn nhẹ $\vect{q}_{I_k} \in \R^6$ và $\vect{q}_{T_k} \in \R^6$:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{6 tín hiệu chất lượng hình ảnh $\vect{q}_{I_k}$:} (i) cờ ảnh phẳng/thiếu ($\mathbb{I}[\sigma_{\text{gray}} < 0{,}015]$); (ii) độ nét ảnh qua phương sai toán tử Laplacian 2D chuẩn hóa $\log(1 + 1000\cdot\text{Var}(\nabla^2 I)) / 6$ (giảm mạnh khi ảnh mờ theo tiêu chuẩn đo tiêu cự của Pech-Pacheco và cộng sự \cite{pech2000diatom}); (iii) độ lệch chuẩn cường độ sáng toàn cục; (iv) tỷ lệ pixel bão hòa màu cao ở dải viền 18\% trên/dưới nhằm phát hiện khung banner khuyến mãi Shopee/LazMall; (v) tỷ lệ pixel bão hòa cực đoan hoặc quá tối; và (vi) entropy chuẩn hóa của lược đồ mức xám 32 mức.
+    \item \textbf{6 tín hiệu chất lượng văn bản $\vect{q}_{T_k}$:} (i) cờ tiêu đề trống/thiếu; (ii) số lượng từ chuẩn hóa $\log(1 + N_{\text{word}}) / 4$; (iii) độ dài ký tự chuẩn hóa; (iv) tỷ lệ xuất hiện các cụm từ khóa spam SEO TMĐT (hỗ trợ cả tiếng Anh và tiếng Việt như \textit{freeship xtra, giá rẻ, xả kho, hỏa tốc, bán chạy}); (v) tỷ lệ token chứa chữ số mã hiệu/dung lượng; và (vi) tỷ lệ đa dạng từ vựng (số từ duy nhất chia tổng số từ).
+\end{itemize}
+Toàn bộ các tín hiệu $\vect{q}_I, \vect{q}_T$ được chuẩn hóa bằng \texttt{StandardScaler} khớp \textbf{duy nhất trên tập huấn luyện} theo đúng nguyên tắc tránh rò rỉ dữ liệu.
+
+\subsection{Ba nhánh mã hóa tương tác và Cầu nối liên phương thức}
+Từ các vector CLIP chuẩn hóa L2 $(\vect{e}_{I_1}, \vect{e}_{I_2}, \vect{e}_{T_1}, \vect{e}_{T_2}) \in \R^{512}$, kế thừa cấu trúc tương tác cặp kiểu mạng song sinh (Siamese) \cite{reimers2019sbert}, nhóm định nghĩa toán tử tương tác đối xứng của hai vector $\psi(\vect{a}, \vect{b}) = [\vect{a} \odot \vect{b};\; |\vect{a} - \vect{b}|;\; \vect{a}^\top \vect{b}] \in \R^{1025}$. Ba nhánh mạng MLP (2 tầng ẩn kích thước $d_h = 256$ kèm LayerNorm, GELU và Dropout $0{,}25$) mã hóa:
+\begin{align}
+    \vect{h}_I &= \text{MLP}_I\big(\psi(\vect{e}_{I_1}, \vect{e}_{I_2})\big) \in \R^{256}, \qquad z_I = \vect{w}_I^\top \vect{h}_I + b_I \label{eq:branch_img} \\
+    \vect{h}_T &= \text{MLP}_T\big(\psi(\vect{e}_{T_1}, \vect{e}_{T_2})\big) \in \R^{256}, \qquad z_T = \vect{w}_T^\top \vect{h}_T + b_T \label{eq:branch_txt} \\
+    \vect{h}_C &= \text{MLP}_C\big([\vect{e}_{I_1} \odot \vect{e}_{T_2};\; \vect{e}_{T_1} \odot \vect{e}_{I_2};\; s_{IT,1}, s_{IT,2}, s_{c12}, s_{c21}]\big) \in \R^{256} \label{eq:branch_cross}
+\end{align}
+Nhánh \textbf{Cross-Modal Bridge} ở \cref{eq:branch_cross} đóng vai trò cầu nối ngữ nghĩa: ngay cả khi tin đăng B bị mất hoàn toàn tiêu đề ($T_2 = \emptyset$), tích tương tác $\vect{e}_{T_1} \odot \vect{e}_{I_2}$ và $s_{c21} = \vect{e}_{T_1}^\top \vect{e}_{I_2}$ vẫn đối chiếu trực tiếp tiêu đề sạch của sản phẩm A với hình ảnh của sản phẩm B.
+
+\subsection{Bộ cổng thích nghi QCA-Gate và hợp nhất phần dư}
+Khối \textbf{QCA-Gate (Quality- and Consistency-Aware Gate)} tổng hợp vector chẩn đoán đa chiều $\vect{d}_{\text{diag}} \in \R^{34}$ kết hợp 6 đại lượng tương đồng cosine (cùng kênh và liên kênh), chuẩn ẩn của hai nhánh ($\|\vect{h}_I\|_2, \|\vect{h}_T\|_2$), độ tự tin dự đoán đơn kênh ($\text{conf}_m = 2|\sigma(z_m) - 0{,}5|$) và 24 đặc trưng chất lượng nội tại của cả hai tin đăng:
+\begin{equation}
+    \vect{d}_{\text{diag}} = \big[s_{I,12},\; s_{T,12},\; s_{IT,1},\; s_{IT,2},\; s_{c12},\; s_{c21},\; \tfrac{\|\vect{h}_I\|_2}{16},\; \tfrac{\|\vect{h}_T\|_2}{16},\; \text{conf}_I,\; \text{conf}_T,\; \vect{q}_{I_1},\; \vect{q}_{I_2},\; \vect{q}_{T_1},\; \vect{q}_{T_2}\big]
+    \label{eq:diag_vec}
+\end{equation}
+Mạng cổng $\text{GateMLP}$ (2 tầng ẩn $96 \to 48 \to 3$) sinh ra cặp trọng số tin cậy phương thức chuẩn hóa và cổng cầu nối:
+\begin{equation}
+    (g_{\text{img}}, g_{\text{txt}}) = \text{Softmax}\big(\text{GateMLP}(\vect{d}_{\text{diag}})_{1:2}\big), \qquad g_{\text{cross}} = \sigma\big(\text{GateMLP}(\vect{d}_{\text{diag}})_3\big)
+    \label{eq:qca_gate}
+\end{equation}
+Biểu diễn hợp nhất và logit đầu ra cuối cùng kết hợp cả không gian đặc trưng lẫn tổ hợp phần dư của hai logit đơn kênh (với hệ số học được $\lambda$ khởi tạo $0{,}5$):
+\begin{equation}
+    \vect{h}_{\text{joint}} = \big[g_{\text{img}}\vect{h}_I + g_{\text{txt}}\vect{h}_T;\; g_{\text{cross}}\vect{h}_C\big] \in \R^{512}, \qquad
+    z_{\text{final}} = f_{\text{head}}(\vect{h}_{\text{joint}}) + \lambda\big(g_{\text{img}} z_I + g_{\text{txt}} z_T\big)
+    \label{eq:adaptive_fusion}
+\end{equation}
+
+\subsection{Chiến lược huấn luyện chịu nhiễu: Modality Dropout và NAM-Loss}
+Để QCA-Gate học được hành vi thích nghi thực thụ trên cả nhiễu đầu vào lẫn nhiễu nhãn, quá trình huấn luyện áp dụng hai kỹ thuật đồng thời:
+\begin{enumerate}[label=\arabic*)]
+    \item \textbf{Noise-Augmented Modality Dropout:} Mở rộng nguyên lý Modality Dropout \cite{neverova2016moddrop} sang nhiễu TMĐT thực tế, trong mỗi mini-batch huấn luyện, 28\% số cặp được thay ngẫu nhiên một phía bằng biểu diễn CLIP của \textit{ảnh nhiễu thực tế} (blur/banner/occlusion/missing), 28\% số cặp thay bằng \textit{văn bản nhiễu thực tế} (drop/typo/spam/missing), và 44\% giữ sạch hoàn toàn. Giám sát phụ trên $z_I$ và $z_T$ được gắn mặt nạ chỉ tính trên các mẫu có kênh tương ứng còn sạch, tránh làm hỏng bộ mã hóa đơn kênh.
+    \item \textbf{Hàm mất mát NAM-Loss (SCE + Warmup Confidence Re-weighting):} Sử dụng hàm mất mát Symmetric Cross-Entropy \cite{wang2019sce} với $\alpha = 0{,}65, \beta = 0{,}35$:
+    \begin{equation}
+        \mathcal{L}_{\text{SCE}}(p_i, y_i) = \alpha \mathcal{L}_{\text{BCE}}(p_i, y_i) + 0{,}25\,\beta \mathcal{L}_{\text{RCE}}(p_i, y_i)
+        \label{eq:sce_nampm}
+    \end{equation}
+    Khai thác giai đoạn học sớm trước khi ghi nhớ nhiễu \cite{han2018coteaching,liu2020early}, sau giai đoạn khởi động ($t \ge 4$ epoch), mỗi mẫu trong batch được gán trọng số tin cậy động dựa trên mức độ vượt trội của sai số BCE so với trung vị batch $\mu_{\text{med}}$:
+    \begin{equation}
+        w_i = \text{clip}\!\left(\exp\!\big(-\gamma \max(0, \ell_i - \mu_{\text{med}})\big),\; w_{\min},\; 1{,}0\right), \qquad \gamma = 1{,}2,\; w_{\min} = 0{,}15
+        \label{eq:reweight}
+    \end{equation}
+    Hàm mục tiêu tổng thể kết hợp mất mát chính đã điều trọng và mất mát phụ có mặt nạ kênh sạch:
+    \begin{equation}
+        \mathcal{L}_{\text{NAM}} = \frac{1}{B}\sum_{i=1}^{B} \tilde{w}_i \mathcal{L}_{\text{SCE}}(p_i, y_i) + 0{,}25 \cdot \frac{1}{2}\big(\mathcal{L}_{\text{aux},I} + \mathcal{L}_{\text{aux},T}\big)
+        \label{eq:total_loss}
+    \end{equation}
+\end{enumerate}
+
+\section{Thiết kế ứng dụng Web Demo cho Shopee và Lazada}
+\label{sec:thietke_ui}
+
+Ứng dụng minh họa được xây dựng bằng thư viện \textbf{Gradio} (\texttt{src/demo\_app.py}) với bố cục 3 tab phục vụ đồng thời trình diễn mô hình, báo cáo và cộng tác nhóm:
+\begin{itemize}[leftmargin=1.5cm]
+    \item \textbf{Tab 1 -- Kiểm thử trực tiếp Shopee / Lazada:} Gồm hai cột nhập ảnh và tiêu đề sản phẩm A, B (hỗ trợ tiếng Việt qua Multilingual CLIP và có sẵn các mẫu sản phẩm Lazada Việt Nam bấm chọn nhanh), bộ chọn chế độ mô phỏng nhiễu trực tiếp (\textit{Banner Shopee/LazMall, Làm mờ, Che khuất, Mất ảnh, Spam SEO tiếng Việt}), cùng vùng hiển thị ảnh sau nhiễu, bảng so sánh xác suất giữa \textit{Naive Fusion} vs \textit{NAM-PM} và thanh trọng số trực quan \textbf{QCA-Gate} $(g_{\text{img}}, g_{\text{txt}})$.
+    \item \textbf{Tab 2 -- Thư viện kết quả \& tải báo cáo:} Hiển thị toàn bộ 9 biểu đồ thực nghiệm 300 DPI và cho phép tải trực tiếp báo cáo về máy.
+    \item \textbf{Tab 3 -- Góp ý thành viên Nhóm 14:} Biểu mẫu thu thập nhận xét, đề xuất chỉnh sửa từ các thành viên và lưu bền vững tại \texttt{results/team\_feedback.json}.
+\end{itemize}

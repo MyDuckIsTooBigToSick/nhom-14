@@ -1,0 +1,1476 @@
+(() => {
+  'use strict';
+
+  const VIEW_META = {
+    search: {
+      title: 'Quét kho 1 sản phẩm',
+      subtitle: 'Đưa vào 1 sản phẩm để truy xuất tầng 1 bằng CLIP và xếp hạng tầng 2 qua cổng QCA-Gate',
+    },
+    cluster: {
+      title: 'Gom cụm & ghép CSV hàng loạt',
+      subtitle: 'Tự động gom các tin đăng trùng sản phẩm từ danh sách hỗn độn nhiều shop, xếp giá rẻ nhất và đo F1 / ARI',
+    },
+    compare: {
+      title: 'So sánh cặp 1-vs-1',
+      subtitle: 'Đo trực tiếp phản ứng của cổng QCA-Gate so với Naive Fusion và 12 chỉ số chất lượng',
+    },
+    catalog: {
+      title: 'Kho Lazada VN',
+      subtitle: 'Hơn 1.489 sản phẩm thực tế thuộc 5 ngành hàng đã lập chỉ mục vector 512 chiều cùng sản phẩm nạp từ trình duyệt',
+    },
+    clips: {
+      title: 'Tiện ích trình duyệt',
+      subtitle: 'Hộp thư nhận trực tiếp sản phẩm từ Shopee, Lazada và Tiki qua tiện ích Chrome/Edge',
+    },
+  };
+
+  const state = {
+    view: 'search',
+    health: null,
+    catalog: [],
+    catalogCounts: {},
+    categories: {},
+    catalogFilter: 'all',
+    catalogQuery: '',
+    clips: [],
+    activePair: { A: null, B: null },
+    search: {
+      sampleId: '',
+      clipId: '',
+      file: null,
+      previewUrl: '',
+      lastResponse: null,
+      busy: false,
+    },
+    compare: {
+      a: { sampleId: '', clipId: '', file: null, previewUrl: '', label: 'Chưa chọn' },
+      b: { sampleId: '', clipId: '', file: null, previewUrl: '', label: 'Chưa chọn' },
+      lastFocusSide: 'a',
+      busy: false,
+    },
+    cluster: {
+      mode: 'benchmark',
+      csvFile: null,
+      hasResult: false,
+      busy: false,
+    },
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function esc(str) {
+    return String(str ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#39;');
+  }
+
+  function pct(v) {
+    return `${(Number(v || 0) * 100).toFixed(1)}%`;
+  }
+
+  async function parseJsonSafe(res) {
+    const text = await res.text();
+    try {
+      const data = JSON.parse(text);
+      if (!res.ok) throw new Error(data.detail || `Máy chủ báo lỗi (${res.status})`);
+      return data;
+    } catch (err) {
+      if (err instanceof SyntaxError) {
+        throw new Error(`Máy chủ xử lý lỗi (${res.status}). Hãy kiểm tra cửa sổ dòng lệnh.`);
+      }
+      throw err;
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $('toast');
+    const sr = $('sr-status');
+    el.textContent = msg;
+    sr.textContent = msg;
+    el.classList.add('visible');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('visible'), 2600);
+  }
+
+  function diagnoseGate(gImg, gTxt, gCross, imgNoise, txtNoise, isMatch, naiveMatch) {
+    const parts = [];
+    if (gTxt - gImg >= 0.14) {
+      parts.push(`Cổng QCA-Gate giảm trọng số ảnh (${pct(gImg)}) và ưu tiên văn bản (${pct(gTxt)}) do phát hiện suy giảm chất lượng hình ảnh.`);
+    } else if (gImg - gTxt >= 0.14) {
+      parts.push(`Cổng QCA-Gate dồn trọng số về hình ảnh (${pct(gImg)}) khi văn bản kém tin cậy (${pct(gTxt)}).`);
+    } else {
+      parts.push(`Cả hai kênh ảnh (${pct(gImg)}) và văn bản (${pct(gTxt)}) ổn định, cổng kết hợp hài hòa cùng cầu nối chéo (${pct(gCross)}).`);
+    }
+    if (isMatch !== naiveMatch) {
+      if (isMatch && !naiveMatch) {
+        parts.push('Mô hình đối chứng Naive Fusion đã bỏ sót cặp khớp này do nhiễu, trong khi NAM-PM vẫn giữ đúng kết quả.');
+      } else {
+        parts.push('Mô hình Naive Fusion bị nhiễu dẫn tới kết luận lệch so với NAM-PM.');
+      }
+    } else if (imgNoise !== 'clean' || txtNoise !== 'clean') {
+      parts.push('Cả hai mô hình giữ cùng kết luận nhưng NAM-PM phản ánh rõ sự dịch chuyển trọng số kênh.');
+    }
+    return parts.join(' ');
+  }
+
+  /* ======================== NAVIGATION ======================== */
+  function switchView(name) {
+    if (!VIEW_META[name]) return;
+    state.view = name;
+    document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
+      if (btn.dataset.view === name) {
+        btn.setAttribute('aria-current', 'page');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
+    });
+    document.querySelectorAll('.view-panel').forEach((panel) => {
+      panel.classList.toggle('active', panel.id === `view-${name}`);
+    });
+    $('page-title').textContent = VIEW_META[name].title;
+    $('page-subtitle').textContent = VIEW_META[name].subtitle;
+
+    if (name === 'clips') {
+      fetchClips();
+    } else if (name === 'cluster' && !state.cluster.hasResult && !state.cluster.busy) {
+      runClusterBenchmark();
+    }
+  }
+
+  /* ======================== HEALTH & DATA LOAD ======================== */
+  async function fetchHealth() {
+    try {
+      const res = await fetch('/api/health');
+      if (!res.ok) throw new Error('API chưa sẵn sàng');
+      const data = await res.json();
+      state.health = data;
+      $('engine-dot').className = 'status-dot ready';
+      $('engine-status-text').textContent = 'Sẵn sàng';
+      $('engine-device').textContent = data.device.toUpperCase();
+      $('engine-encoder').textContent = data.multilingual ? 'mCLIP · Đa ngữ' : 'CLIP ViT-B/32';
+      $('engine-threshold').textContent = `τ = ${data.nampm_threshold}`;
+      $('nav-catalog-count').textContent = String(data.catalog_size);
+      $('nav-clips-count').textContent = String(data.clips_count);
+      $('tel-cat-size').textContent = String(data.catalog_size);
+      $('tel-th').textContent = `τ = ${data.nampm_threshold}`;
+      if (data.extension_dir) {
+        const extEl = $('ext-folder-path');
+        if (extEl) extEl.textContent = data.extension_dir;
+        const modalPath = document.querySelector('#ext-dialog .path-box span');
+        if (modalPath) modalPath.textContent = data.extension_dir;
+      }
+    } catch {
+      $('engine-dot').className = 'status-dot err';
+      $('engine-status-text').textContent = 'Mất kết nối';
+    }
+  }
+
+  async function fetchCatalog() {
+    const res = await fetch('/api/catalog?limit=1800');
+    const data = await res.json();
+    state.catalog = data.items || [];
+    state.catalogCounts = data.counts || {};
+    state.categories = data.categories || {};
+    $('nav-catalog-count').textContent = String(state.catalog.length);
+    renderSearchPresets();
+    renderCatalogFilters();
+    renderCatalogGrid();
+  }
+
+  async function fetchClips() {
+    try {
+      const res = await fetch('/api/clips');
+      const data = await res.json();
+      state.clips = data.clips || [];
+      state.activePair = data.active_pair || { A: null, B: null };
+      $('nav-clips-count').textContent = String(state.clips.length);
+      renderClipsList();
+    } catch {
+      // ignore transient error
+    }
+  }
+
+  /* ======================== VIEW 1: TWO-STAGE SEARCH ======================== */
+  function pickShowcasePresets() {
+    const preferred = [
+      { cat: 'home_lifestyle', kw: 'shd6011' },
+      { cat: 'health_beauty', kw: 'dầu gội' },
+      { cat: 'electronic', kw: 'camera' },
+      { cat: 'fashion', kw: 'mũ nồi' },
+    ];
+    const picked = [];
+    for (const spec of preferred) {
+      const byKw = state.catalog.find(
+        (it) => it.category === spec.cat && it.title.toLowerCase().includes(spec.kw)
+      );
+      const fallback = state.catalog.find((it) => it.category === spec.cat);
+      const found = byKw || fallback;
+      if (found) picked.push(found);
+    }
+    return picked.length ? picked : state.catalog.slice(0, 4);
+  }
+
+  function shortPresetLabel(title) {
+    const words = title.trim().split(/\s+/).slice(0, 4).join(' ');
+    return words.length > 26 ? `${words.slice(0, 25)}…` : words;
+  }
+
+  function renderSearchPresets() {
+    const box = $('search-preset-pills');
+    const presets = pickShowcasePresets();
+    box.innerHTML = presets
+      .map(
+        (it) => `
+      <button type="button" class="pill${state.search.sampleId === it.id ? ' active' : ''}" data-sample-id="${esc(it.id)}">
+        <img class="pill-thumb" src="${esc(it.alt_image_url)}" alt="" loading="lazy">
+        <span>${esc(shortPresetLabel(it.alt_title || it.title))}</span>
+      </button>`
+      )
+      .join('');
+  }
+
+  function setSearchPreview(src, sourceText) {
+    const dz = $('search-dropzone');
+    const img = $('search-preview-img');
+    const empty = $('search-dropzone-empty');
+    const bar = $('search-dropzone-bar');
+
+    state.search.previewUrl = src || '';
+    $('search-source-badge').textContent = sourceText || 'Tự chọn hoặc dán ảnh';
+
+    if (src) {
+      img.src = src;
+      img.classList.remove('hidden');
+      empty.classList.add('hidden');
+      bar.classList.remove('hidden');
+      dz.classList.add('has-image');
+    } else {
+      img.removeAttribute('src');
+      img.classList.add('hidden');
+      empty.classList.remove('hidden');
+      bar.classList.add('hidden');
+      dz.classList.remove('has-image');
+    }
+  }
+
+  function loadCatalogSampleIntoSearch(sampleId, autoRun = true) {
+    const item = state.catalog.find((it) => it.id === sampleId);
+    if (!item) return;
+    state.search.sampleId = item.id;
+    state.search.clipId = '';
+    state.search.file = null;
+    $('search-title-input').value = item.alt_title || item.title;
+    setSearchPreview(item.alt_image_url, `Góc chụp phụ · ${item.category_label}`);
+    renderSearchPresets();
+    if (autoRun) runSearch();
+  }
+
+  function loadClipIntoSearch(clipId, autoRun = true) {
+    const clip = state.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    state.search.clipId = clip.id;
+    state.search.sampleId = '';
+    state.search.file = null;
+    $('search-title-input').value = clip.title;
+    setSearchPreview(clip.image_url, `Từ tiện ích · ${clip.source}`);
+    renderSearchPresets();
+    switchView('search');
+    if (autoRun) runSearch();
+  }
+
+  function setSearchFile(file, label = 'Ảnh tải lên / dán') {
+    state.search.file = file;
+    state.search.sampleId = '';
+    state.search.clipId = '';
+    const url = URL.createObjectURL(file);
+    setSearchPreview(url, label);
+    renderSearchPresets();
+  }
+
+  async function runSearch() {
+    if (state.search.busy) return;
+    const title = $('search-title-input').value.trim();
+    if (!state.search.file && !state.search.sampleId && !state.search.clipId && !title) {
+      showToast('Hãy chọn ảnh, dán ảnh hoặc nhập tiêu đề trước khi quét kho');
+      return;
+    }
+
+    state.search.busy = true;
+    const btn = $('run-search-btn');
+    btn.disabled = true;
+    btn.querySelector('span').textContent = 'Đang quét 2 tầng...';
+
+    try {
+      const fd = new FormData();
+      fd.append('title', title);
+      fd.append('img_noise', $('search-img-noise').value);
+      fd.append('txt_noise', $('search-txt-noise').value);
+      fd.append('top_k', '10');
+      if (state.search.file) {
+        fd.append('file', state.search.file, state.search.file.name || 'query.png');
+      } else if (state.search.clipId) {
+        fd.append('clip_id', state.search.clipId);
+      } else if (state.search.sampleId) {
+        fd.append('sample_id', state.search.sampleId);
+      }
+
+      const res = await fetch('/api/search', { method: 'POST', body: fd });
+      const data = await parseJsonSafe(res);
+      state.search.lastResponse = data;
+      renderSearchResults(data);
+    } catch (err) {
+      showToast(err.message || 'Lỗi kết nối máy chủ');
+    } finally {
+      state.search.busy = false;
+      btn.disabled = false;
+      btn.querySelector('span').textContent = 'Quét kho 2 tầng';
+    }
+  }
+
+  function renderSearchResults(data) {
+    const { query, telemetry, results } = data;
+
+    // Telemetry strip
+    $('tel-cat-size').textContent = String(telemetry.catalog_size);
+    $('tel-s1').textContent = `${telemetry.stage1_candidates} ứng viên · ${telemetry.stage1_ms} ms`;
+    $('tel-s2').textContent = `${telemetry.stage2_ms} ms (mã hóa ${telemetry.encode_ms} ms)`;
+    $('tel-th').textContent = `τ = ${telemetry.nampm_threshold}`;
+
+    // Processed query & 6 key cues
+    $('search-processed-box').classList.remove('hidden');
+    $('search-proc-img').src = query.processed_image;
+    $('search-proc-title').textContent = query.processed_title;
+
+    const qi = query.cues.image;
+    const qt = query.cues.text;
+    const cueCards = [
+      { k: 'Độ nét ảnh', v: qi.missing ? 'Thiếu ảnh' : qi.sharpness.toFixed(2), flag: qi.missing || qi.sharpness < 0.2 },
+      { k: 'Bão hòa viền', v: qi.border_saturation.toFixed(2), flag: qi.border_saturation > 0.45 },
+      { k: 'Tỷ lệ spam chữ', v: qt.spam_ratio.toFixed(2), flag: qt.spam_ratio > 0.15 },
+      { k: 'Số từ tiêu đề', v: qt.missing ? 'Trống' : qt.word_norm.toFixed(2), flag: qt.missing || qt.word_norm < 0.12 },
+    ];
+    $('search-cue-grid').innerHTML = cueCards
+      .map(
+        (c) => `
+      <div class="cue-cell">
+        <span class="cue-k">${esc(c.k)}</span>
+        <span class="cue-v${c.flag ? ' flag' : ''}">${esc(c.v)}</span>
+      </div>`
+      )
+      .join('');
+
+    if (!results || results.length === 0) {
+      $('search-gate-card').classList.add('hidden');
+      $('search-ledger').classList.add('hidden');
+      $('search-empty').classList.remove('hidden');
+      return;
+    }
+
+    $('search-empty').classList.add('hidden');
+    $('search-gate-card').classList.remove('hidden');
+    $('search-ledger').classList.remove('hidden');
+
+    // Top-1 QCA-Gate Calibration Bench
+    const top1 = results[0];
+    const naiveMatch = top1.naive_prob >= telemetry.naive_threshold;
+    $('top1-nampm-score').textContent = pct(top1.nampm_prob);
+    $('top1-naive-score').textContent = `${pct(top1.naive_prob)} (${naiveMatch ? 'Khớp' : 'Khác'})`;
+
+    const tag = $('top1-verdict-tag');
+    tag.textContent = top1.is_match ? 'Cùng sản phẩm' : 'Không có trong kho';
+    tag.className = `tag ${top1.is_match ? 'tag-ok' : 'tag-warn'}`;
+
+    $('gate-seg-img').style.width = `${(top1.g_img * 100).toFixed(1)}%`;
+    $('gate-seg-txt').style.width = `${(top1.g_txt * 100).toFixed(1)}%`;
+    $('gate-val-img').textContent = pct(top1.g_img);
+    $('gate-val-txt').textContent = pct(top1.g_txt);
+    $('gate-val-cross').textContent = pct(top1.g_cross);
+
+    if (!top1.is_match) {
+      if (top1.sku_audit?.has_conflict && top1.sku_audit.conflicts?.length) {
+        const reason = top1.sku_audit.conflicts.map((c) => `${c.title} (${c.detail})`).join(' · ');
+        $('gate-diagnosis').textContent =
+          `Phát hiện sản phẩm gần giống (cùng hãng/bao bì) nhưng xung đột thuộc tính SKU: ${reason}. Hệ thống xếp loại Khác sản phẩm để tránh đối khớp nhầm phiên bản.`;
+      } else {
+        $('gate-diagnosis').textContent =
+          `Không tìm thấy sản phẩm trùng khớp trong kho hiện tại (${telemetry.catalog_size} sản phẩm — ứng viên gần nhất chỉ đạt ${pct(top1.nampm_prob)} < ngưỡng ${pct(telemetry.nampm_threshold)}). ` +
+          'Để kiểm tra đối khớp 2 sàn cho mặt hàng mới chưa có trong kho, hãy mở sản phẩm tương tự trên sàn thứ hai rồi gửi vào ô A và ô B để so sánh trực tiếp.';
+      }
+    } else {
+      $('gate-diagnosis').textContent = diagnoseGate(
+        top1.g_img,
+        top1.g_txt,
+        top1.g_cross,
+        query.img_noise,
+        query.txt_noise,
+        top1.is_match,
+        naiveMatch
+      );
+    }
+
+    // Ranked Candidate Ledger
+    const tbody = $('search-results-body');
+    tbody.innerHTML = results
+      .map((item, i) => {
+        const isGroundTruth = state.search.sampleId && item.id === state.search.sampleId;
+        const gImgW = (item.g_img * 100).toFixed(1);
+        const gTxtW = (item.g_txt * 100).toFixed(1);
+        const gCrossW = (item.g_cross * 100).toFixed(1);
+        return `
+        <div class="ledger-row${i === 0 ? ' is-top' : ''}">
+          <span class="rank-num">#${i + 1}</span>
+          <img class="row-thumb" src="${esc(item.image_url)}" alt="${esc(item.title)}" loading="lazy">
+          <div class="row-info">
+            <div class="row-title">${esc(item.title)}</div>
+            <div class="row-meta">
+              <span>${esc(item.category_label)}</span>
+              <span>·</span>
+              <span>${esc(item.source)}</span>
+              ${item.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(item.price)}</span>` : ''}
+              ${item.page_url ? `<span>·</span><a href="${esc(item.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+              ${isGroundTruth ? '<span class="tag tag-accent">Khớp mẫu gốc</span>' : ''}
+              ${item.sku_audit?.matched_variant ? `<span class="tag tag-ok">Khớp Loại: ${esc(item.sku_audit.matched_variant.variant)}</span>` : ''}
+              ${item.sku_audit?.has_conflict ? `<span class="tag tag-err" title="${esc(item.sku_audit.conflicts.map(c => c.detail).join(' · '))}">Xung đột SKU</span>` : ''}
+            </div>
+          </div>
+          <div class="mini-gate" title="Phân bổ cổng QCA-Gate: Ảnh / Văn bản và cầu nối chéo">
+            <div class="mini-gate-bar">
+              <div class="gate-seg img" style="width:${gImgW}%"></div>
+              <div class="gate-seg txt" style="width:${gTxtW}%"></div>
+            </div>
+            <div class="mini-gate-nums">
+              <span>A ${Math.round(item.g_img * 100)}%</span>
+              <span>C ${Math.round(item.g_txt * 100)}%</span>
+              <span>X ${Math.round(item.g_cross * 100)}%</span>
+            </div>
+          </div>
+          <div class="score-col">
+            <span class="score-main${item.is_match ? ' ok' : ''}">${pct(item.nampm_prob)}</span>
+            <span class="score-sub">Naive ${pct(item.naive_prob)}</span>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-inspect-idx="${i}">Chi tiết</button>
+          </div>
+        </div>`;
+      })
+      .join('');
+  }
+
+  function openCandidateInspector(index) {
+    const res = state.search.lastResponse;
+    if (!res || !res.results[index]) return;
+    const item = res.results[index];
+    const th = res.telemetry.nampm_threshold;
+    const body = $('detail-dialog-body');
+    body.innerHTML = `
+      <div style="display:grid; grid-template-columns:84px minmax(0,1fr); gap:16px; align-items:start;">
+        <img src="${esc(item.image_url)}" alt="${esc(item.title)}" style="width:84px; height:84px; border-radius:8px; object-fit:cover; border:1px solid var(--border-subtle);">
+        <div>
+          <div style="font-size:14px; font-weight:500; line-height:1.45;">${esc(item.title)}</div>
+          <div class="row-meta mt-3">
+            <span class="tag ${item.is_match ? 'tag-ok' : 'tag-err'}">${item.is_match ? 'Cùng sản phẩm' : 'Khác sản phẩm'}</span>
+            <span>${esc(item.category_label)}</span>
+            <span>·</span>
+            <span>${esc(item.source)}</span>
+          </div>
+        </div>
+      </div>
+      <div class="metric-strip">
+        <div class="metric-tile"><span class="metric-k">NAM-PM (τ=${th})</span><span class="metric-v">${pct(item.nampm_prob)}</span></div>
+        <div class="metric-tile"><span class="metric-k">Naive Fusion</span><span class="metric-v">${pct(item.naive_prob)}</span></div>
+        <div class="metric-tile"><span class="metric-k">Cosine ảnh</span><span class="metric-v">${item.cos_img.toFixed(3)}</span></div>
+        <div class="metric-tile"><span class="metric-k">Cosine chữ</span><span class="metric-v">${item.cos_txt.toFixed(3)}</span></div>
+      </div>
+      <div>
+        <div class="panel-meta">Trọng số cổng QCA-Gate</div>
+        <div class="gate-bar-track mt-3">
+          <div class="gate-seg img" style="width:${(item.g_img * 100).toFixed(1)}%"></div>
+          <div class="gate-seg txt" style="width:${(item.g_txt * 100).toFixed(1)}%"></div>
+        </div>
+        <div class="gate-legend mt-3">
+          <span class="legend-item"><span class="legend-swatch img"></span>Ảnh <span class="legend-val">${pct(item.g_img)}</span></span>
+          <span class="legend-item"><span class="legend-swatch txt"></span>Văn bản <span class="legend-val">${pct(item.g_txt)}</span></span>
+          <span class="legend-item"><span class="legend-swatch cross"></span>Cầu nối chéo <span class="legend-val">${pct(item.g_cross)}</span></span>
+        </div>
+      </div>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button type="button" class="btn btn-primary btn-sm" id="dialog-send-compare-btn" data-cand-id="${esc(item.id)}">Đưa vào phòng thí nghiệm 1-vs-1</button>
+      </div>`;
+
+    $('dialog-send-compare-btn').addEventListener('click', () => {
+      $('detail-dialog').close();
+      transferSearchToCompare(item);
+    });
+    $('detail-dialog').showModal();
+  }
+
+  function transferSearchToCompare(candidate) {
+    // Side A = catalog candidate (clean reference), Side B = current search query + noise
+    const catItem = state.catalog.find((it) => it.id === candidate.id);
+    if (catItem) {
+      setCompareSide('a', {
+        sampleId: catItem.id,
+        clipId: '',
+        file: null,
+        previewUrl: catItem.image_url,
+        title: catItem.title,
+        label: catItem.source || 'Lazada VN',
+      });
+    } else {
+      setCompareSide('a', {
+        sampleId: '',
+        clipId: candidate.id.startsWith('clip_') ? candidate.id : '',
+        file: null,
+        previewUrl: candidate.image_url,
+        title: candidate.title,
+        label: candidate.source || 'Ứng viên',
+      });
+    }
+
+    setCompareSide('b', {
+      sampleId: state.search.sampleId,
+      clipId: state.search.clipId,
+      file: state.search.file,
+      previewUrl: state.search.previewUrl,
+      title: $('search-title-input').value.trim(),
+      label: $('search-source-badge').textContent,
+    });
+    $('cmp-b-img-noise').value = $('search-img-noise').value;
+    $('cmp-b-txt-noise').value = $('search-txt-noise').value;
+
+    switchView('compare');
+    runCompare();
+  }
+
+  /* ======================== VIEW 2: 1-VS-1 LAB ======================== */
+  function setCompareSide(side, cfg) {
+    const slot = state.compare[side];
+    slot.sampleId = cfg.sampleId || '';
+    slot.clipId = cfg.clipId || '';
+    slot.file = cfg.file || null;
+    slot.previewUrl = cfg.previewUrl || '';
+    slot.label = cfg.label || 'Chưa chọn';
+
+    $(`cmp-${side}-badge`).textContent = slot.label;
+    if (typeof cfg.title === 'string') {
+      $(`cmp-${side}-title`).value = cfg.title;
+    }
+    if (Array.isArray(cfg.variants)) {
+      $(`cmp-${side}-variants`).value = cfg.variants.join(', ');
+    } else if (typeof cfg.variants === 'string') {
+      $(`cmp-${side}-variants`).value = cfg.variants;
+    } else if (cfg.resetVariants) {
+      $(`cmp-${side}-variants`).value = '';
+    }
+
+    const img = $(`cmp-${side}-img`);
+    const empty = $(`cmp-${side}-empty`);
+    const dz = $(`cmp-${side}-dropzone`);
+    if (slot.previewUrl) {
+      img.src = slot.previewUrl;
+      img.classList.remove('hidden');
+      empty.classList.add('hidden');
+      dz.classList.add('has-image');
+    } else {
+      img.removeAttribute('src');
+      img.classList.add('hidden');
+      empty.classList.remove('hidden');
+      dz.classList.remove('has-image');
+    }
+  }
+
+  function applyComparePreset(preset) {
+    if (!state.catalog.length) return;
+    const presets = pickShowcasePresets();
+    const itemA = presets[0] || state.catalog[0];
+    const itemDiff = state.catalog.find((it) => it.category === itemA.category && it.id !== itemA.id) || state.catalog[1];
+
+    if (preset === 'diff_item') {
+      setCompareSide('a', {
+        sampleId: itemA.id,
+        previewUrl: itemA.image_url,
+        title: itemA.title,
+        label: itemA.category_label,
+      });
+      setCompareSide('b', {
+        sampleId: itemDiff.id,
+        previewUrl: itemDiff.image_url,
+        title: itemDiff.title,
+        label: itemDiff.category_label,
+      });
+      $('cmp-b-img-noise').value = 'clean';
+      $('cmp-b-txt-noise').value = 'clean';
+    } else {
+      setCompareSide('a', {
+        sampleId: itemA.id,
+        previewUrl: itemA.image_url,
+        title: itemA.title,
+        label: `Góc 1 · ${itemA.category_label}`,
+      });
+      setCompareSide('b', {
+        sampleId: itemA.id,
+        previewUrl: itemA.alt_image_url,
+        title: itemA.alt_title || itemA.title,
+        label: `Góc 2 · ${itemA.category_label}`,
+      });
+      $('cmp-b-img-noise').value = preset === 'banner' ? 'banner' : preset === 'missing_img' ? 'missing' : 'clean';
+      $('cmp-b-txt-noise').value = preset === 'spam_txt' ? 'spam' : 'clean';
+    }
+    runCompare();
+  }
+
+  async function runCompare() {
+    if (state.compare.busy) return;
+    const a = state.compare.a;
+    const b = state.compare.b;
+    const titleA = $('cmp-a-title').value.trim();
+    const titleB = $('cmp-b-title').value.trim();
+
+    if ((!a.file && !a.sampleId && !a.clipId && !titleA) || (!b.file && !b.sampleId && !b.clipId && !titleB)) {
+      showToast('Cần chọn sản phẩm hoặc tải ảnh cho cả hai phía A và B');
+      return;
+    }
+
+    state.compare.busy = true;
+    const btn = $('run-compare-btn');
+    btn.disabled = true;
+    btn.querySelector('span').textContent = 'Đang phân tích...';
+
+    try {
+      const fd = new FormData();
+      fd.append('title_a', titleA);
+      fd.append('title_b', titleB);
+      fd.append('variants_a', $('cmp-a-variants').value.trim());
+      fd.append('variants_b', $('cmp-b-variants').value.trim());
+      fd.append('img_b_noise', $('cmp-b-img-noise').value);
+      fd.append('txt_b_noise', $('cmp-b-txt-noise').value);
+
+      if (a.file) fd.append('file_a', a.file, a.file.name || 'a.png');
+      else if (a.clipId) fd.append('clip_id_a', a.clipId);
+      else if (a.sampleId) fd.append('sample_id_a', a.sampleId);
+
+      if (b.file) fd.append('file_b', b.file, b.file.name || 'b.png');
+      else if (b.clipId) fd.append('clip_id_b', b.clipId);
+      else if (b.sampleId) fd.append('sample_id_b', b.sampleId);
+
+      const res = await fetch('/api/compare', { method: 'POST', body: fd });
+      const data = await parseJsonSafe(res);
+      renderCompareResult(data);
+    } catch (err) {
+      showToast(err.message || 'Lỗi khi gọi API so sánh');
+    } finally {
+      state.compare.busy = false;
+      btn.disabled = false;
+      btn.querySelector('span').textContent = 'Đối khớp sản phẩm A và B';
+    }
+  }
+
+  function renderCompareResult(data) {
+    $('cmp-results').classList.remove('hidden');
+    const { nampm, naive, similarities, processed_b, cues_a, cues_b, latency_ms } = data;
+
+    $('cmp-latency-label').textContent = `Suy luận QCA-Gate: ${latency_ms.infer} ms · Tổng: ${latency_ms.total} ms`;
+
+    $('cmp-nam-prob').textContent = pct(nampm.prob);
+    $('cmp-nam-th').textContent = String(nampm.threshold);
+    const namTag = $('cmp-nam-tag');
+    namTag.textContent = nampm.is_match ? 'Cùng sản phẩm' : 'Khác sản phẩm';
+    namTag.className = `tag ${nampm.is_match ? 'tag-ok' : 'tag-err'}`;
+
+    $('cmp-g-img').style.width = `${(nampm.g_img * 100).toFixed(1)}%`;
+    $('cmp-g-txt').style.width = `${(nampm.g_txt * 100).toFixed(1)}%`;
+    $('cmp-g-img-v').textContent = pct(nampm.g_img);
+    $('cmp-g-txt-v').textContent = pct(nampm.g_txt);
+    $('cmp-g-cross-v').textContent = pct(nampm.g_cross);
+    $('cmp-diagnosis').textContent = diagnoseGate(
+      nampm.g_img,
+      nampm.g_txt,
+      nampm.g_cross,
+      $('cmp-b-img-noise').value,
+      $('cmp-b-txt-noise').value,
+      nampm.is_match,
+      naive.is_match
+    );
+
+    const auditBox = $('cmp-sku-audit');
+    const aud = data.sku_audit;
+    if (aud && aud.has_conflict && Array.isArray(aud.conflicts) && aud.conflicts.length) {
+      auditBox.className = 'audit-box';
+      const itemsHtml = aud.conflicts
+        .map(
+          (c) => `<div class="audit-item"><span style="font-weight:500">${esc(c.title)}:</span> ${esc(c.detail)}</div>`
+        )
+        .join('');
+      const matchNote = aud.matches?.length
+        ? `<div class="audit-sub">Thuộc tính trùng (nhưng chưa đủ để kết luận cùng SKU): ${esc(aud.matches.join(' · '))}</div>`
+        : '';
+      auditBox.innerHTML = `
+        <div class="audit-head">
+          <span>Kiểm định thuộc tính SKU (Tầng 3) · Phát hiện khác dòng / phiên bản</span>
+          <span class="mono">Nơ-ron ${pct(nampm.neural_prob)} → Sau kiểm định ${pct(nampm.prob)}</span>
+        </div>
+        ${itemsHtml}
+        ${matchNote}`;
+    } else if (aud && aud.matched_variant) {
+      auditBox.className = 'audit-box is-variant-match';
+      auditBox.innerHTML = `
+        <div class="audit-head">
+          <span>Khớp phân loại con (Trang nhiều lựa chọn ↔ Sản phẩm lẻ)</span>
+          <span class="mono">Phía ${esc(aud.matched_variant.side)} · ${esc(aud.matched_variant.variant)}</span>
+        </div>
+        <div class="audit-item">${esc(aud.matched_variant.reason)}</div>`;
+    } else {
+      auditBox.className = 'audit-box hidden';
+      auditBox.innerHTML = '';
+    }
+
+    $('cmp-naive-prob').textContent = pct(naive.prob);
+    $('cmp-naive-th').textContent = String(naive.threshold);
+    const naiveTag = $('cmp-naive-tag');
+    naiveTag.textContent = naive.is_match ? 'Cùng sản phẩm' : 'Khác sản phẩm';
+    naiveTag.className = `tag ${naive.is_match ? 'tag-ok' : 'tag-err'}`;
+
+    $('cmp-proc-b-img').src = processed_b.image;
+    $('cmp-proc-b-title').textContent = processed_b.title;
+
+    $('cmp-cos-img').textContent = similarities.cos_img.toFixed(3);
+    $('cmp-cos-txt').textContent = similarities.cos_txt.toFixed(3);
+    $('cmp-aux-img').textContent = pct(nampm.branch_img_prob);
+    $('cmp-aux-txt').textContent = pct(nampm.branch_txt_prob);
+
+    const rows = [
+      ['Thiếu dữ liệu ảnh', 'Ảnh', cues_a.image.missing ? 'Có' : 'Không', cues_b.image.missing ? 'Có' : 'Không'],
+      ['Độ nét Laplacian', 'Ảnh', cues_a.image.sharpness.toFixed(3), cues_b.image.sharpness.toFixed(3)],
+      ['Độ tương phản', 'Ảnh', cues_a.image.contrast.toFixed(3), cues_b.image.contrast.toFixed(3)],
+      ['Bão hòa vùng viền', 'Ảnh', cues_a.image.border_saturation.toFixed(3), cues_b.image.border_saturation.toFixed(3)],
+      ['Tỷ lệ pixel cực trị', 'Ảnh', cues_a.image.extreme_pixels.toFixed(3), cues_b.image.extreme_pixels.toFixed(3)],
+      ['Entropy thông tin ảnh', 'Ảnh', cues_a.image.entropy.toFixed(3), cues_b.image.entropy.toFixed(3)],
+      ['Thiếu tiêu đề', 'Văn bản', cues_a.text.missing ? 'Có' : 'Không', cues_b.text.missing ? 'Có' : 'Không'],
+      ['Độ dài số từ chuẩn hóa', 'Văn bản', cues_a.text.word_norm.toFixed(3), cues_b.text.word_norm.toFixed(3)],
+      ['Độ dài ký tự chuẩn hóa', 'Văn bản', cues_a.text.char_norm.toFixed(3), cues_b.text.char_norm.toFixed(3)],
+      ['Tỷ lệ từ khóa spam', 'Văn bản', cues_a.text.spam_ratio.toFixed(3), cues_b.text.spam_ratio.toFixed(3)],
+      ['Tỷ lệ chữ số (mã/dung tích)', 'Văn bản', cues_a.text.digit_ratio.toFixed(3), cues_b.text.digit_ratio.toFixed(3)],
+      ['Độ đa dạng từ vựng', 'Văn bản', cues_a.text.vocab_diversity.toFixed(3), cues_b.text.vocab_diversity.toFixed(3)],
+    ];
+
+    $('cmp-cues-tbody').innerHTML = rows
+      .map(
+        ([name, ch, va, vb]) => `
+      <tr>
+        <td>${esc(name)}</td>
+        <td style="color:var(--text-muted)">${esc(ch)}</td>
+        <td class="mono">${esc(va)}</td>
+        <td class="mono">${esc(vb)}</td>
+      </tr>`
+      )
+      .join('');
+  }
+
+  /* ======================== VIEW 3: CATALOG ======================== */
+  function renderCatalogFilters() {
+    const box = $('catalog-cat-pills');
+    const keys = ['all', 'home_lifestyle', 'health_beauty', 'electronic', 'fashion', 'babies_toys', 'extension_clip'];
+    const labels = { all: 'Tất cả', ...state.categories };
+    box.innerHTML = keys
+      .filter((k) => k === 'all' || (state.catalogCounts[k] || 0) > 0)
+      .map(
+        (k) => `
+      <button type="button" class="pill${state.catalogFilter === k ? ' active' : ''}" data-cat="${esc(k)}">
+        <span>${esc(labels[k] || k)}</span>
+        <span class="mono" style="color:var(--text-muted)">${state.catalogCounts[k] || 0}</span>
+      </button>`
+      )
+      .join('');
+  }
+
+  function renderCatalogGrid() {
+    const grid = $('catalog-grid');
+    const q = state.catalogQuery.trim().toLowerCase();
+    const filtered = state.catalog.filter((it) => {
+      if (state.catalogFilter !== 'all' && it.category !== state.catalogFilter) return false;
+      if (q && !it.title.toLowerCase().includes(q) && !it.category_label.toLowerCase().includes(q)) return false;
+      return true;
+    });
+
+    if (!filtered.length) {
+      grid.innerHTML = '<div class="empty-box" style="grid-column:1/-1"><p class="empty-title">Không tìm thấy sản phẩm phù hợp</p><p class="empty-desc">Thử từ khóa khác hoặc chuyển về bộ lọc Tất cả.</p></div>';
+      return;
+    }
+
+    grid.innerHTML = filtered
+      .slice(0, 60)
+      .map(
+        (it) => `
+      <article class="product-card">
+        <div class="product-media">
+          <img src="${esc(it.image_url)}" alt="${esc(it.title)}" loading="lazy">
+          <span class="product-cat-badge">${esc(it.category_label)}</span>
+        </div>
+        <div class="product-body">
+          <div class="product-title">${esc(it.title)}</div>
+          <div class="product-actions">
+            <button type="button" class="btn btn-secondary btn-sm" data-cat-action="search" data-id="${esc(it.id)}">Quét chéo</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cat-action="a" data-id="${esc(it.id)}">Vào A</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-cat-action="b" data-id="${esc(it.id)}">Vào B</button>
+          </div>
+        </div>
+      </article>`
+      )
+      .join('');
+  }
+
+  /* ======================== VIEW 4: EXTENSION CLIPS ======================== */
+  function renderClipsList() {
+    const list = $('clips-list');
+    const empty = $('clips-empty');
+    if (!state.clips.length) {
+      list.innerHTML = '';
+      empty.classList.remove('hidden');
+      return;
+    }
+    empty.classList.add('hidden');
+    list.innerHTML = state.clips
+      .map(
+        (c) => `
+      <div class="clip-row">
+        <img class="clip-thumb" src="${esc(c.image_url)}" alt="${esc(c.title)}">
+        <div class="row-info">
+          <div class="row-title">${esc(c.title)}</div>
+          <div class="row-meta">
+            <span class="tag">${esc(c.source)}</span>
+            ${c.price ? `<span class="mono" style="color:var(--text-primary)">${esc(c.price)}</span>` : ''}
+            <span class="mono">${esc(c.timestamp)}</span>
+            ${c.page_url ? `<a href="${esc(c.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở trang gốc</a>` : ''}
+          </div>
+        </div>
+        <div class="clip-actions">
+          <button type="button" class="btn btn-primary btn-sm" data-clip-action="search" data-id="${esc(c.id)}">Quét kho</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-clip-action="a" data-id="${esc(c.id)}">Đặt A</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-clip-action="b" data-id="${esc(c.id)}">Đặt B</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-clip-action="delete" data-id="${esc(c.id)}">Xóa</button>
+        </div>
+      </div>`
+      )
+      .join('');
+  }
+
+  async function deleteClip(clipId) {
+    const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast('Đã xóa sản phẩm khỏi hộp thư tiện ích');
+      await fetchClips();
+      await fetchHealth();
+    }
+  }
+
+  /* ======================== DROPZONE & PASTE HELPERS ======================== */
+  function bindDropzone(dropzoneEl, fileInputEl, onFile) {
+    dropzoneEl.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      fileInputEl.click();
+    });
+    dropzoneEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        fileInputEl.click();
+      }
+    });
+    fileInputEl.addEventListener('change', () => {
+      if (fileInputEl.files && fileInputEl.files[0]) {
+        onFile(fileInputEl.files[0]);
+        fileInputEl.value = '';
+      }
+    });
+    dropzoneEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzoneEl.classList.add('drag-over');
+    });
+    dropzoneEl.addEventListener('dragleave', () => dropzoneEl.classList.remove('drag-over'));
+    dropzoneEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzoneEl.classList.remove('drag-over');
+      const file = e.dataTransfer?.files?.[0];
+      if (file && file.type.startsWith('image/')) {
+        onFile(file);
+      }
+    });
+  }
+
+  function handleGlobalPaste(e) {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    let imageFile = null;
+    for (const it of items) {
+      if (it.type.startsWith('image/')) {
+        imageFile = it.getAsFile();
+        break;
+      }
+    }
+    if (!imageFile) return;
+
+    if (state.view === 'compare') {
+      const side = state.compare.lastFocusSide || 'a';
+      setCompareSide(side, {
+        file: imageFile,
+        previewUrl: URL.createObjectURL(imageFile),
+        label: 'Dán từ bảng nhớ tạm',
+      });
+      showToast(`Đã dán ảnh vào sản phẩm ${side.toUpperCase()}`);
+    } else {
+      switchView('search');
+      setSearchFile(imageFile, 'Dán từ bảng nhớ tạm (Ctrl+V)');
+      showToast('Đã dán ảnh vào ô tìm kiếm');
+      runSearch();
+    }
+  }
+
+  async function copyExtPath() {
+    const text = $('ext-folder-path').textContent.trim();
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast('Đã sao chép đường dẫn thư mục chrome_extension');
+    } catch {
+      showToast(text);
+    }
+  }
+
+  /* ======================== VIEW: BATCH CLUSTERING & CSV ======================== */
+  function switchClusterMode(mode) {
+    state.cluster.mode = mode;
+    document.querySelectorAll('#cluster-mode-pills .pill').forEach((b) => {
+      b.classList.toggle('active', b.dataset.cmode === mode);
+    });
+    $('cluster-ctrl-benchmark').classList.toggle('hidden', mode !== 'benchmark');
+    $('cluster-ctrl-upload').classList.toggle('hidden', mode !== 'upload');
+    $('cluster-ctrl-clips').classList.toggle('hidden', mode !== 'clips');
+  }
+
+  async function runClusterBenchmark() {
+    if (state.cluster.busy) return;
+    state.cluster.busy = true;
+    const btn = $('run-cluster-bench-btn');
+    btn.disabled = true;
+    btn.textContent = 'Đang gom cụm trên GPU...';
+    try {
+      const fd = new FormData();
+      fd.append('num_products', $('cluster-num-prods').value);
+      fd.append('noisy_mode', $('cluster-noise-mode').value);
+      fd.append('seed', '42');
+      const res = await fetch('/api/cluster/benchmark', { method: 'POST', body: fd });
+      const data = await parseJsonSafe(res);
+      renderClusterResult(data);
+    } catch (err) {
+      showToast(err.message || 'Lỗi khi chạy gom cụm');
+    } finally {
+      state.cluster.busy = false;
+      btn.disabled = false;
+      btn.textContent = 'Chạy gom cụm NAM-PM';
+    }
+  }
+
+  async function runClusterClips() {
+    if (state.cluster.busy) return;
+    state.cluster.busy = true;
+    const btn = $('run-cluster-clips-btn');
+    btn.disabled = true;
+    btn.textContent = 'Đang gom cụm hộp thư...';
+    try {
+      const res = await fetch('/api/cluster/clips', { method: 'POST' });
+      const data = await parseJsonSafe(res);
+      renderClusterResult(data);
+    } catch (err) {
+      showToast(err.message || 'Hộp thư tiện ích chưa đủ sản phẩm');
+    } finally {
+      state.cluster.busy = false;
+      btn.disabled = false;
+      btn.textContent = 'Gom cụm hộp thư tiện ích';
+    }
+  }
+
+  async function runClusterUpload() {
+    if (state.cluster.busy || !state.cluster.csvFile) return;
+    state.cluster.busy = true;
+    const btn = $('run-cluster-upload-btn');
+    btn.disabled = true;
+    btn.textContent = 'Đang xử lý file...';
+    try {
+      const fd = new FormData();
+      fd.append('file', state.cluster.csvFile, state.cluster.csvFile.name);
+      const res = await fetch('/api/cluster/upload', { method: 'POST', body: fd });
+      const data = await parseJsonSafe(res);
+      renderClusterResult(data);
+      showToast(`Đã gom cụm ${data.summary.total_items} dòng từ ${state.cluster.csvFile.name}`);
+    } catch (err) {
+      showToast(err.message || 'Không thể đọc file tải lên');
+    } finally {
+      state.cluster.busy = false;
+      btn.disabled = false;
+      btn.textContent = 'Gom cụm file đã chọn';
+    }
+  }
+
+  function renderClusterResult(data) {
+    state.cluster.hasResult = true;
+    $('cluster-empty').classList.add('hidden');
+    $('cluster-results').classList.remove('hidden');
+    $('export-cluster-csv').disabled = false;
+
+    const s = data.summary;
+    $('cl-kpi-items').textContent = String(s.total_items);
+    $('cl-kpi-dups').textContent = `${s.duplicate_clusters} cụm (${s.duplicate_items} tin)`;
+    $('cl-kpi-singles').textContent = String(s.singleton_count);
+    $('cl-kpi-blocked').textContent = String(s.blocked_conflicts_count);
+    $('cl-kpi-time').textContent = `${s.total_ms} ms`;
+
+    // Ground-truth metrics box (NAM-PM vs Naive Fusion)
+    const mBox = $('cluster-metrics-box');
+    if (data.metrics) {
+      mBox.classList.remove('hidden');
+      const m = data.metrics;
+      $('cl-nam-count-tag').textContent = `${m.nampm_clusters} cụm / gốc ${m.gt_clusters}`;
+      $('cl-nam-f1').textContent = pct(m.nampm.pairwise_f1);
+      $('cl-nam-ari').textContent = m.nampm.ari.toFixed(3);
+      $('cl-nam-p').textContent = pct(m.nampm.pairwise_precision);
+      $('cl-nam-r').textContent = pct(m.nampm.pairwise_recall);
+
+      $('cl-naive-count-tag').textContent = `${m.naive_clusters} cụm / gốc ${m.gt_clusters}`;
+      $('cl-naive-f1').textContent = pct(m.naive.pairwise_f1);
+      $('cl-naive-ari').textContent = m.naive.ari.toFixed(3);
+      $('cl-naive-p').textContent = pct(m.naive.pairwise_precision);
+      $('cl-naive-r').textContent = pct(m.naive.pairwise_recall);
+    } else {
+      mBox.classList.add('hidden');
+    }
+
+    // Duplicate clusters
+    const dupList = $('cl-dup-list');
+    const clusters = data.clusters || [];
+    $('cl-dup-caption').textContent = `${clusters.length} cụm có từ 2 tin đăng trở lên`;
+    if (!clusters.length) {
+      dupList.innerHTML = '<div class="empty-box"><p class="empty-title">Không phát hiện tin đăng trùng lặp</p><p class="empty-desc">Tất cả sản phẩm trong tập đầu vào đều là các mã SKU độc lập.</p></div>';
+    } else {
+      dupList.innerHTML = clusters
+        .map((c) => {
+          const priceSpan = c.min_price && c.max_price && c.min_price !== c.max_price
+            ? `<span class="tag tag-ok">${esc(c.min_price)} → ${esc(c.max_price)}${c.price_spread ? ` · Chênh ${esc(c.price_spread)}` : ''}</span>`
+            : c.min_price
+              ? `<span class="tag">${esc(c.min_price)}</span>`
+              : '';
+          const varTag = c.matched_variants?.length
+            ? `<span class="tag tag-accent">Khớp Loại: ${esc(c.matched_variants.join(', '))}</span>`
+            : '';
+          const membersHtml = c.items
+            .map(
+              (m) => `
+            <div class="cluster-member">
+              <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
+              <div class="row-info">
+                <div class="row-title">${esc(m.title)}</div>
+                <div class="row-meta">
+                  <span>${esc(m.source)}</span>
+                  ${m.noise_tag && m.noise_tag !== 'Sạch' ? `<span>·</span><span class="tag tag-warn">${esc(m.noise_tag)}</span>` : ''}
+                  ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+                </div>
+              </div>
+              <div class="member-price-col">
+                ${m.price ? `<span class="mono" style="font-size:13.5px; color:var(--text-primary)">${esc(m.price)}</span>` : '<span class="panel-meta">--</span>'}
+                ${m.is_cheapest ? '<span class="tag tag-ok">Rẻ nhất cụm</span>' : ''}
+              </div>
+            </div>`
+            )
+            .join('');
+          return `
+          <article class="cluster-card">
+            <div class="cluster-card-head">
+              <div class="cluster-head-left">
+                <span class="cluster-id">${esc(c.cluster_id)}</span>
+                <span class="cluster-title" title="${esc(c.canonical_title)}">${esc(c.canonical_title)}</span>
+              </div>
+              <div class="cluster-head-right">
+                <span class="tag">${c.size} shop</span>
+                ${priceSpan}
+                ${varTag}
+                <span class="tag mono">NAM-PM ${pct(c.avg_match_prob)} · A${Math.round(c.avg_g_img * 100)}/C${Math.round(c.avg_g_txt * 100)}</span>
+              </div>
+            </div>
+            <div>${membersHtml}</div>
+          </article>`;
+        })
+        .join('');
+    }
+
+    // Blocked conflicts
+    const blocked = data.blocked_conflicts || [];
+    const bPanel = $('cl-blocked-panel');
+    if (blocked.length) {
+      bPanel.classList.remove('hidden');
+      $('cl-blocked-list').innerHTML = blocked
+        .map(
+          (b) => `
+        <div class="conflict-row">
+          <div class="row-info">
+            <div style="font-size:13px; color:var(--text-primary);">${esc(b.title_a)} <span style="color:var(--err)">≠</span> ${esc(b.title_b)}</div>
+            <div class="row-meta">${esc(b.reasons.join(' · '))}</div>
+          </div>
+          <span class="tag tag-err mono">Chặn ghép · Nơ-ron ${pct(b.neural_prob)} → ${pct(b.calibrated_prob)}</span>
+        </div>`
+        )
+        .join('');
+    } else {
+      bPanel.classList.add('hidden');
+    }
+
+    // Singletons
+    const singles = data.singletons || [];
+    const sSec = $('cl-single-section');
+    if (singles.length) {
+      sSec.classList.remove('hidden');
+      $('cl-single-caption').textContent = `${singles.length} sản phẩm độc lập`;
+      $('cl-single-grid').innerHTML = singles
+        .map(
+          (m) => `
+        <div class="singleton-item">
+          <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
+          <div class="row-info">
+            <div class="row-title">${esc(m.title)}</div>
+            <div class="row-meta">
+              <span>${esc(m.source)}</span>
+              ${m.price ? `<span>·</span><span class="mono">${esc(m.price)}</span>` : ''}
+            </div>
+          </div>
+        </div>`
+        )
+        .join('');
+    } else {
+      sSec.classList.add('hidden');
+    }
+  }
+
+  /* ======================== EVENT WIRING ======================== */
+  function wireEvents() {
+    // Sidebar nav
+    document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => switchView(btn.dataset.view));
+    });
+
+    $('topbar-clips-btn').addEventListener('click', () => switchView('clips'));
+    $('open-ext-guide-btn').addEventListener('click', () => $('ext-dialog').showModal());
+    $('clips-install-btn').addEventListener('click', () => $('ext-dialog').showModal());
+    $('clips-empty-guide-btn').addEventListener('click', () => $('ext-dialog').showModal());
+    $('ext-dialog-close').addEventListener('click', () => $('ext-dialog').close());
+    $('detail-dialog-close').addEventListener('click', () => $('detail-dialog').close());
+    $('copy-ext-path-btn').addEventListener('click', copyExtPath);
+    $('modal-copy-path-btn').addEventListener('click', copyExtPath);
+
+    // Search View
+    bindDropzone($('search-dropzone'), $('search-file-input'), (file) => {
+      setSearchFile(file, file.name || 'Ảnh tải lên');
+      runSearch();
+    });
+
+    $('search-clear-img').addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.search.file = null;
+      state.search.sampleId = '';
+      state.search.clipId = '';
+      setSearchPreview('', 'Tự chọn hoặc dán ảnh');
+      renderSearchPresets();
+    });
+
+    $('search-preset-pills').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-sample-id]');
+      if (btn) loadCatalogSampleIntoSearch(btn.dataset.sampleId, true);
+    });
+
+    $('run-search-btn').addEventListener('click', runSearch);
+    $('search-img-noise').addEventListener('change', () => {
+      if (state.search.lastResponse || state.search.sampleId || state.search.file || state.search.clipId) runSearch();
+    });
+    $('search-txt-noise').addEventListener('change', () => {
+      if (state.search.lastResponse || state.search.sampleId || state.search.file || state.search.clipId) runSearch();
+    });
+
+    $('top1-compare-btn').addEventListener('click', () => {
+      const top1 = state.search.lastResponse?.results?.[0];
+      if (top1) transferSearchToCompare(top1);
+    });
+
+    $('search-results-body').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-inspect-idx]');
+      if (btn) openCandidateInspector(Number(btn.dataset.inspectIdx));
+    });
+
+    // Compare View
+    bindDropzone($('cmp-a-dropzone'), $('cmp-a-file'), (file) => {
+      state.compare.lastFocusSide = 'a';
+      setCompareSide('a', { file, previewUrl: URL.createObjectURL(file), label: file.name || 'Ảnh tải lên' });
+    });
+    bindDropzone($('cmp-b-dropzone'), $('cmp-b-file'), (file) => {
+      state.compare.lastFocusSide = 'b';
+      setCompareSide('b', { file, previewUrl: URL.createObjectURL(file), label: file.name || 'Ảnh tải lên' });
+    });
+    $('cmp-a-dropzone').addEventListener('focus', () => { state.compare.lastFocusSide = 'a'; });
+    $('cmp-b-dropzone').addEventListener('focus', () => { state.compare.lastFocusSide = 'b'; });
+
+    $('compare-presets').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-preset]');
+      if (btn) applyComparePreset(btn.dataset.preset);
+    });
+
+    $('run-compare-btn').addEventListener('click', runCompare);
+    $('cmp-b-img-noise').addEventListener('change', () => {
+      if (!$('cmp-results').classList.contains('hidden')) runCompare();
+    });
+    $('cmp-b-txt-noise').addEventListener('change', () => {
+      if (!$('cmp-results').classList.contains('hidden')) runCompare();
+    });
+
+    $('swap-compare-btn').addEventListener('click', () => {
+      const prevA = { ...state.compare.a, title: $('cmp-a-title').value };
+      const prevB = { ...state.compare.b, title: $('cmp-b-title').value };
+      setCompareSide('a', prevB);
+      setCompareSide('b', prevA);
+      if (!$('cmp-results').classList.contains('hidden')) runCompare();
+    });
+
+    // Catalog View
+    $('catalog-cat-pills').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-cat]');
+      if (!btn) return;
+      state.catalogFilter = btn.dataset.cat;
+      renderCatalogFilters();
+      renderCatalogGrid();
+    });
+
+    $('catalog-search-input').addEventListener('input', (e) => {
+      state.catalogQuery = e.target.value;
+      renderCatalogGrid();
+    });
+
+    $('catalog-grid').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-cat-action]');
+      if (!btn) return;
+      const item = state.catalog.find((it) => it.id === btn.dataset.id);
+      if (!item) return;
+      const act = btn.dataset.catAction;
+      if (act === 'search') {
+        switchView('search');
+        loadCatalogSampleIntoSearch(item.id, true);
+      } else if (act === 'a' || act === 'b') {
+        setCompareSide(act, {
+          sampleId: item.id,
+          previewUrl: item.image_url,
+          title: item.title,
+          label: item.category_label,
+        });
+        showToast(`Đã đưa sản phẩm vào ô ${act.toUpperCase()}`);
+        switchView('compare');
+      }
+    });
+
+    // Clips View
+    $('refresh-clips-btn').addEventListener('click', async () => {
+      await fetchClips();
+      await fetchHealth();
+      showToast('Đã cập nhật hộp thư tiện ích');
+    });
+
+    $('clips-list').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-clip-action]');
+      if (!btn) return;
+      const clip = state.clips.find((c) => c.id === btn.dataset.id);
+      if (!clip) return;
+      const act = btn.dataset.clipAction;
+      if (act === 'search') {
+        loadClipIntoSearch(clip.id, true);
+      } else if (act === 'a' || act === 'b') {
+        setCompareSide(act, {
+          clipId: clip.id,
+          previewUrl: clip.image_url,
+          title: clip.title,
+          variants: clip.variants || [],
+          label: `Tiện ích · ${clip.source}`,
+        });
+        showToast(`Đã đưa sản phẩm vào ô ${act.toUpperCase()}`);
+        switchView('compare');
+      } else if (act === 'delete') {
+        deleteClip(clip.id);
+      }
+    });
+
+    // Batch Clustering & CSV View
+    $('cluster-mode-pills').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-cmode]');
+      if (btn) switchClusterMode(btn.dataset.cmode);
+    });
+    $('run-cluster-bench-btn').addEventListener('click', runClusterBenchmark);
+    $('run-cluster-clips-btn').addEventListener('click', runClusterClips);
+    $('run-cluster-upload-btn').addEventListener('click', runClusterUpload);
+    $('export-cluster-csv').addEventListener('click', () => {
+      window.location.href = '/api/cluster/export-csv';
+    });
+
+    const csvDz = $('csv-dropzone');
+    const csvInput = $('csv-file-input');
+    const onCsvPicked = (file) => {
+      state.cluster.csvFile = file;
+      $('csv-file-label').textContent = `${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
+      $('run-cluster-upload-btn').disabled = false;
+    };
+    csvDz.addEventListener('click', () => csvInput.click());
+    csvDz.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        csvInput.click();
+      }
+    });
+    csvInput.addEventListener('change', () => {
+      if (csvInput.files && csvInput.files[0]) onCsvPicked(csvInput.files[0]);
+    });
+    csvDz.addEventListener('dragover', (e) => { e.preventDefault(); });
+    csvDz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer?.files?.[0]) onCsvPicked(e.dataTransfer.files[0]);
+    });
+
+    // Global Clipboard Paste
+    document.addEventListener('paste', handleGlobalPaste);
+  }
+
+  async function renderLiveScanResults() {
+    try {
+      const res = await fetch('/api/scan-page/latest');
+      const data = await res.json();
+      const scan = data.scan;
+      if (!scan || !scan.target) return false;
+
+      switchView('search');
+      state.search.clipId = scan.target.id || '';
+      state.search.sampleId = '';
+      state.search.file = null;
+      $('search-title-input').value = scan.target.title || '';
+      setSearchPreview(scan.target.image_url, `Quét trực tiếp · ${scan.total_scanned} shop trên sàn`);
+
+      const adapted = {
+        query: {
+          processed_title: scan.target.title,
+          processed_image: scan.target.image_url,
+          img_noise: 'clean',
+          txt_noise: 'clean',
+          cues: {
+            image: { missing: false, sharpness: 1, border_saturation: 0 },
+            text: { missing: false, spam_ratio: 0, word_norm: 0.5 },
+          },
+        },
+        telemetry: {
+          catalog_size: scan.total_scanned,
+          stage1_candidates: scan.total_scanned,
+          encode_ms: scan.elapsed_ms,
+          stage1_ms: 0.1,
+          stage2_ms: scan.elapsed_ms,
+          nampm_threshold: scan.threshold,
+          naive_threshold: scan.naive_threshold,
+        },
+        results: scan.results || [],
+      };
+      state.search.lastResponse = adapted;
+      renderSearchResults(adapted);
+      showToast(`Đã đối chiếu ${scan.total_scanned} shop trực tiếp — ${scan.matched_count} shop khớp`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /* ======================== DEEP LINK & BOOT ======================== */
+  async function handleUrlParams() {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('view') === 'cluster') {
+      switchView('cluster');
+      if (params.get('src') === 'clips') {
+        switchClusterMode('clips');
+        await runClusterClips();
+      }
+      return true;
+    }
+    if (params.get('mode') === 'live_scan') {
+      return await renderLiveScanResults();
+    }
+    const clipId = params.get('clip');
+    const slot = params.get('slot');
+
+    if (clipId) {
+      await fetchClips();
+      const clip = state.clips.find((c) => c.id === clipId);
+      if (clip) {
+        if (slot === 'A' || slot === 'B') {
+          const s = slot.toLowerCase();
+          setCompareSide(s, {
+            clipId: clip.id,
+            previewUrl: clip.image_url,
+            title: clip.title,
+            variants: clip.variants || [],
+            label: `Tiện ích · ${clip.source}`,
+          });
+          // Also restore the other active slot if present
+          const otherKey = slot === 'A' ? 'B' : 'A';
+          const otherId = state.activePair?.[otherKey];
+          if (otherId) {
+            const otherClip = state.clips.find((c) => c.id === otherId);
+            if (otherClip) {
+              setCompareSide(otherKey.toLowerCase(), {
+                clipId: otherClip.id,
+                previewUrl: otherClip.image_url,
+                title: otherClip.title,
+                variants: otherClip.variants || [],
+                label: `Tiện ích · ${otherClip.source}`,
+              });
+            }
+          }
+          switchView('compare');
+          if (state.compare.a.previewUrl && state.compare.b.previewUrl) {
+            runCompare();
+          }
+          return true;
+        }
+        loadClipIntoSearch(clip.id, true);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function boot() {
+    wireEvents();
+    await Promise.all([fetchHealth(), fetchCatalog(), fetchClips()]);
+
+    const handledDeepLink = await handleUrlParams();
+    if (!handledDeepLink && state.catalog.length > 0) {
+      // Pre-populate View 1 with the first real Lazada VN sample (second angle -> search catalog)
+      const presets = pickShowcasePresets();
+      if (presets[0]) {
+        loadCatalogSampleIntoSearch(presets[0].id, true);
+      }
+      // Pre-populate View 2 cleanly so Compare tab is ready immediately too
+      const a0 = state.catalog[0];
+      setCompareSide('a', {
+        sampleId: a0.id,
+        previewUrl: a0.image_url,
+        title: a0.title,
+        label: `Góc 1 · ${a0.category_label}`,
+      });
+      setCompareSide('b', {
+        sampleId: a0.id,
+        previewUrl: a0.alt_image_url,
+        title: a0.alt_title || a0.title,
+        label: `Góc 2 · ${a0.category_label}`,
+      });
+    }
+  }
+
+  boot();
+})();

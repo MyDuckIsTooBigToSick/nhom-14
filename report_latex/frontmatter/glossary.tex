@@ -1,0 +1,33 @@
+% ==============================================================================
+% FRONTMATTER: GLOSSARY.TEX
+% Danh mục thuật ngữ chuyên ngành (4 cột chuẩn ICTU).
+% ==============================================================================
+
+\chapter*{DANH MỤC THUẬT NGỮ}
+\addcontentsline{toc}{chapter}{DANH MỤC THUẬT NGỮ}
+
+\begin{table}[H]
+\centering
+\footnotesize
+\renewcommand{\arraystretch}{1.02}
+\caption{Danh mục các thuật ngữ chuyên ngành sử dụng trong báo cáo}
+\label{tab:glossary}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{3.0cm} >{\raggedright\arraybackslash}p{3.3cm} c >{\raggedright\arraybackslash}X}
+    \toprule
+    \textbf{Thuật ngữ} & \textbf{Tiếng Anh} & \textbf{Viết tắt} & \textbf{Giải thích} \\
+    \midrule
+    Đối khớp sản phẩm & Product Matching & PM & Bài toán xác định hai tin đăng TMĐT khác nhau có cùng chỉ một sản phẩm thực tế hay không. \\
+    Học đa phương thức & Multimodal Learning & MM & Phương pháp kết hợp đồng thời nhiều nguồn dữ liệu (hình ảnh, văn bản, thuộc tính) trong cùng một mô hình. \\
+    Hợp nhất có cổng & Gated Fusion & GF & Cơ chế gán trọng số động giữa các kênh dữ liệu dựa trên ngữ cảnh và độ tin cậy đầu vào. \\
+    Độ nhất quán liên phương thức & Cross-Modal Consistency & CMC & Mức độ tương đồng ngữ nghĩa giữa hình ảnh và tiêu đề của cùng một tin đăng trong không gian chung CLIP. \\
+    Cầu nối liên phương thức & Cross-Modal Bridge & CMB & Nhánh đối chiếu chéo ảnh của tin đăng trái với văn bản của tin đăng phải (và ngược lại) để bù trừ khi mất kênh. \\
+    Cặp phủ định khó & Hard Negative Pair & HN & Cặp hai sản phẩm khác nhau nhưng cùng thương hiệu, cùng ngành hàng, có ngoại hình hoặc tên gọi rất gần nhau. \\
+    Bỏ ngẫu nhiên phương thức & Modality Dropout & MD & Kỹ thuật huấn luyện cố ý làm nhiễu hoặc ẩn một phương thức nhằm rèn khả năng suy luận bù trừ chéo. \\
+    Nhiễu nhãn & Label Noise & LN & Hiện tượng một tỷ lệ nhãn trong tập huấn luyện bị gán sai so với thực tế do thu thập bán tự động. \\
+    Hiệu chuẩn xác suất & Probability Calibration & Cal & Mức độ khớp giữa xác suất dự đoán của mô hình với tỷ lệ xảy ra thực tế (đo bằng Brier score). \\
+    Rò rỉ dữ liệu & Data Leakage & DLk & Hiện tượng cùng một thực thể sản phẩm xuất hiện đồng thời ở cả tập huấn luyện và tập kiểm thử gây đánh giá ảo. \\
+    \bottomrule
+\end{tabularx}
+\end{table}
+
+\clearpage

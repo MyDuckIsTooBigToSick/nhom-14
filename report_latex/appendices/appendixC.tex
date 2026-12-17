@@ -1,0 +1,79 @@
+% ==============================================================================
+% PHỤ LỤC C: SIÊU THAM SỐ, PHÂN TÍCH LÁT CẮT VÀ TIẾN ĐỘ THỰC HIỆN NHÓM 14
+% ==============================================================================
+
+\chapter{SIÊU THAM SỐ, PHÂN TÍCH LÁT CẮT VÀ TIẾN ĐỘ THỰC HIỆN}
+\label{app:hyperparams}
+
+\section{Bảng tổng hợp siêu tham số huấn luyện}
+
+\cref{tab:hyperparams} liệt kê đầy đủ cấu hình siêu tham số được sử dụng nhất quán cho toàn bộ các mô hình nơ-ron trong nghiên cứu nhằm đảm bảo tính tái lập.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\caption{Bảng thiết lập siêu tham số huấn luyện mô hình NAM-PM và các mô hình nền}
+\label{tab:hyperparams}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}p{4.4cm} >{\raggedright\arraybackslash}X}
+    \toprule
+    \textbf{Tham số} & \textbf{Giá trị thiết lập} & \textbf{Mục đích / Ý nghĩa} \\
+    \midrule
+    Backbone thị giác \& văn bản & CLIP ViT-B/32 & Trích xuất vector chuẩn hóa L2 kích thước $d = 512$ \\
+    Backbone tiếng Việt (Zero-Shot) & \texttt{\scriptsize clip-ViT-B-32-multilingual-v1} & Chiếu tiêu đề tiếng Việt vào cùng không gian 512 chiều \\
+    Chiều ẩn nhánh tương tác ($d_h$) & 256 (Gate: $96 \to 48 \to 3$) & Cân bằng sức biểu diễn và chi phí tính toán \\
+    Thuật toán tối ưu (Optimizer) & AdamW ($\text{wd} = 10^{-4}$) \cite{loshchilov2019adamw} & Ổn định tối ưu hóa và chống quá khớp \\
+    Tốc độ học \& Lịch học & $\text{LR} = 1{,}5 \times 10^{-3}$, CosineAnnealing \cite{loshchilov2017sgdr} & Giảm tốc độ học mượt về 0 sau 25 epoch \\
+    Batch Size / Epochs / Dropout & 256 / 25 / 0,25 & Hội tụ nhanh trên RTX 4050 ($\approx 40\text{ s}$/mô hình) \\
+    Noise-Augmented Dropout & 28\% ảnh + 28\% chữ / batch & Rèn khối QCA-Gate nhận diện suy biến kênh thực tế \\
+    Tham số NAM-Loss (SCE) & $\alpha = 0{,}65, \beta = 0{,}35, \epsilon = 10^{-3}$ & Hạn chế gradient cực đoan từ nhãn sai \\
+    Warmup Re-weighting & $\text{warmup} = 4, \gamma = 1{,}2, w_{\min} = 0{,}15$ & Giảm trọng số mẫu mất mát cao sau giai đoạn học sớm \\
+    Hạt giống ngẫu nhiên (Seed) & \texttt{SEED = 42} (Bootstrap $B = 1{,}000$) & Đảm bảo tái lập và ước lượng 95\% CI chính xác \\
+    \bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Phân tích lát cắt chi tiết theo danh mục sản phẩm ABO}
+
+\cref{tab:ptype_slice} đối chiếu F1-score giữa \texttt{Naive Fusion} và \textbf{NAM-PM} trên 8 danh mục sản phẩm phổ biến nhất dưới kịch bản nhiễu hỗn hợp 30\%. NAM-PM cải thiện đồng đều trên 100\% danh mục, nổi bật nhất ở nhóm nội thất (\texttt{HEADBOARD}: +11,68\%, \texttt{CHAIR}: +10,39\%) và chăm sóc cá nhân (+6,85\%).
+
+\begin{table}[htbp]
+\centering
+\caption{Hiệu năng F1-score theo 8 danh mục sản phẩm phổ biến (Tập kiểm thử nhiễu hỗn hợp 30\%)}
+\label{tab:ptype_slice}
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}X c c c c}
+    \toprule
+    \textbf{Danh mục sản phẩm (ABO)} & \textbf{Số cặp} & \textbf{Naive Fusion (F1)} & \textbf{NAM-PM (F1)} & \textbf{Cải thiện} \\
+    \midrule
+    \texttt{HEADBOARD} (Đầu giường/Nội thất) & 72 & 0,8421 & \textbf{0,9589} & \textbf{+11,68\%} \\
+    \texttt{CHAIR} (Ghế ngồi) & 72 & 0,8824 & \textbf{0,9863} & \textbf{+10,39\%} \\
+    \texttt{HEALTH\_PERSONAL\_CARE} (Chăm sóc cá nhân) & 72 & 0,8611 & \textbf{0,9296} & +6,85\% \\
+    \texttt{FOOD\_SERVICE\_SUPPLY} (Dụng cụ ăn uống) & 72 & 0,8947 & \textbf{0,9600} & +6,53\% \\
+    \texttt{OFFICE\_PRODUCTS} (Văn phòng phẩm) & 72 & 0,9296 & \textbf{0,9722} & +4,26\% \\
+    \texttt{\scriptsize PORTABLE\_ELECTRONIC\_DEVICE\_COVER} (Ốp điện tử) & 72 & 0,9412 & \textbf{0,9714} & +3,03\% \\
+    \texttt{NECKLACE} (Trang sức) & 72 & 0,9296 & \textbf{0,9444} & +1,49\% \\
+    \texttt{SKIN\_CLEANING\_AGENT} (Chăm sóc da) & 72 & 0,9474 & \textbf{0,9589} & +1,15\% \\
+    \bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Bảng tổng hợp tiến độ các giai đoạn thực hiện của Nhóm 14}
+
+\cref{tab:progress_summary} ghi nhận chi tiết tiến độ thực hiện 5 giai đoạn, sản phẩm bàn giao thực tế trong thư mục dự án và phân công phối hợp giữa 4 thành viên của \textbf{\groupname}.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\caption{Bảng duyệt tiến độ thực hiện 5 giai đoạn của Nhóm 14}
+\label{tab:progress_summary}
+\begin{tabularx}{\textwidth}{c >{\raggedright\arraybackslash}p{3.4cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}p{3.0cm} c}
+    \toprule
+    \textbf{GĐ} & \textbf{Tên giai đoạn} & \textbf{Sản phẩm bàn giao \& Minh chứng} & \textbf{Phụ trách chính} & \textbf{Tiến độ} \\
+    \midrule
+    \textbf{1} & Khảo sát bài toán, môi trường \& kiểm toán dữ liệu & Môi trường \texttt{.venv} CUDA 12.4; tập ABO (25.860 cặp, loại 33 mã trùng) \& \texttt{eda\_summary.json} & Lê Thanh An, Dương Công Lực & 100\% \\
+    \textbf{2} & Mô phỏng nhiễu TMĐT \& Trích xuất đặc trưng GPU & Mô-đun \texttt{noise\_engine.py} (4 loại nhiễu, 12 tín hiệu chất lượng) \& cache CLIP \texttt{data/cache/*.npz} & Dương Công Lực, Lê Mạnh Thắng & 100\% \\
+    \textbf{3} & Thiết kế NAM-PM \& Huấn luyện 8 mô hình so sánh & \texttt{models.py}, \texttt{train\_and\_eval.py}, trọng số \texttt{checkpoints/*.pt} \& bảng \texttt{clean\_benchmark.csv} & Lê Thanh An, Lê Mạnh Thắng & 100\% \\
+    \textbf{4} & Stress-Test nhiễu (0--50\%, nhãn 0--30\%) \& Lazada VN 2024 & Toàn bộ CSV Stress-Test, Ablation, kiểm thử 400 cặp Lazada VN (\texttt{eval\_vn\_lazada.py}) \& 9 hình 300 DPI & Cả 4 thành viên (họp rà soát số liệu) & 100\% \\
+    \textbf{5} & Đóng gói Web Demo, Báo cáo LaTeX \& Slide thuyết trình & Web Demo Gradio (\texttt{demo\_app.py}), báo cáo LaTeX chuẩn ICTU, Slide \texttt{.pptx}, Báo cáo tiến độ \& 2 gói ZIP & Nguyễn Tuấn Vũ, Lê Thanh An & 100\% \\
+    \bottomrule
+\end{tabularx}
+\end{table}
