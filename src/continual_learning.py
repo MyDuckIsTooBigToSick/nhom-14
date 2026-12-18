@@ -20,7 +20,9 @@ import csv
 import hashlib
 import io
 import json
+import os
 import sqlite3
+import tempfile
 import time
 import uuid
 import zipfile
@@ -1037,7 +1039,7 @@ class LiveDataLake:
         return ("\ufeff" + buf.getvalue()).encode("utf-8")
 
     def export_full_bundle_zip_bytes(self, model_version: str = "M8_NAM_PM_v2") -> bytes:
-        """Package pairs CSV, Live Lake items CSV, model version evolution CSV, and JSON summary into 1 ZIP."""
+        """Package pairs CSV, Live Lake items CSV, evolution CSV, JSON summary, AND lossless SQLite sync snapshot into 1 ZIP."""
         buf = io.BytesIO()
         ts_now = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
         summary = {
@@ -1046,9 +1048,155 @@ class LiveDataLake:
             "active_model_version": model_version,
             "stats": self.get_stats(),
         }
+        # Create a clean, consistent SQLite backup snapshot in a temp file for lossless cross-machine merging
+        tmp_path = None
+        db_bytes = b""
+        try:
+            fd, tmp_path = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            with self._connect() as src_conn:
+                dst_conn = sqlite3.connect(tmp_path)
+                try:
+                    src_conn.backup(dst_conn)
+                finally:
+                    dst_conn.close()
+            db_bytes = Path(tmp_path).read_bytes()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr("01_tap_huan_luyen_cap_co_ngay_gio.csv", self.export_pairs_csv_bytes())
             zf.writestr("02_kho_san_pham_live_lake_co_ngay_gio.csv", self.export_items_csv_bytes())
             zf.writestr("03_lich_su_vong_lap_tu_hoc.csv", self.export_versions_csv_bytes())
             zf.writestr("04_tom_tat_tien_hoa_mo_hinh.json", json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8"))
+            if db_bytes:
+                zf.writestr("05_live_lake_sync.db", db_bytes)
         return buf.getvalue()
+
+    def merge_from_sqlite_bytes(self, db_bytes: bytes) -> Dict[str, Any]:
+        """Losslessly merge another teammate's SQLite LiveDataLake into this machine (dedup + preserve timestamps & GPU vectors)."""
+        tmp_path = None
+        items_added = items_skipped = 0
+        pairs_added = pairs_updated = pairs_skipped = 0
+        queue_added = 0
+
+        try:
+            fd, tmp_path = tempfile.mkstemp(suffix=".db")
+            os.close(fd)
+            Path(tmp_path).write_bytes(db_bytes)
+
+            ext_conn = sqlite3.connect(tmp_path)
+            ext_conn.row_factory = sqlite3.Row
+            try:
+                ext_tables = {r[0] for r in ext_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                ext_items = ext_conn.execute("SELECT * FROM items").fetchall() if "items" in ext_tables else []
+                ext_pairs = ext_conn.execute("SELECT * FROM labeled_pairs").fetchall() if "labeled_pairs" in ext_tables else []
+                ext_queue = ext_conn.execute("SELECT * FROM uncertain_queue WHERE status = 'pending'").fetchall() if "uncertain_queue" in ext_tables else []
+            finally:
+                ext_conn.close()
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        with self._connect() as conn:
+            # 1. Merge items (dedup by dedup_key, preserve original created_at & embeddings!)
+            for r in ext_items:
+                dkey = r["dedup_key"]
+                exists = conn.execute("SELECT item_id FROM items WHERE dedup_key = ?", (dkey,)).fetchone()
+                if exists is not None:
+                    items_skipped += 1
+                    continue
+                new_id = r["item_id"]
+                if conn.execute("SELECT 1 FROM items WHERE item_id = ?", (new_id,)).fetchone():
+                    new_id = f"sync_{uuid.uuid4().hex[:8]}"
+                conn.execute(
+                    """
+                    INSERT INTO items (
+                        item_id, dedup_key, title, ocr_text, price, source, page_url, category,
+                        variants_json, image_path, image_url, ood_score, emb_img, emb_txt, q_img, q_txt, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id, dkey, r["title"], r["ocr_text"], r["price"], r["source"],
+                        r["page_url"], r["category"], r["variants_json"], "",
+                        r["image_url"], r["ood_score"], r["emb_img"], r["emb_txt"],
+                        r["q_img"], r["q_txt"], r["created_at"],
+                    ),
+                )
+                items_added += 1
+
+            # 2. Merge labeled_pairs (dedup by pair_key; human_feedback upgrades teacher_pseudo!)
+            for r in ext_pairs:
+                pkey = r["pair_key"]
+                existing = conn.execute("SELECT pair_id, source FROM labeled_pairs WHERE pair_key = ?", (pkey,)).fetchone()
+                if existing is not None:
+                    if existing["source"] != "human_feedback" and r["source"] == "human_feedback":
+                        conn.execute(
+                            """
+                            UPDATE labeled_pairs
+                            SET label = ?, source = ?, confidence = ?, weight = ?, note = ?, feat_blob = ?, created_at = ?
+                            WHERE pair_id = ?
+                            """,
+                            (r["label"], r["source"], r["confidence"], r["weight"], r["note"], r["feat_blob"], r["created_at"], existing["pair_id"]),
+                        )
+                        pairs_updated += 1
+                    else:
+                        pairs_skipped += 1
+                    continue
+                new_pid = r["pair_id"]
+                if conn.execute("SELECT 1 FROM labeled_pairs WHERE pair_id = ?", (new_pid,)).fetchone():
+                    new_pid = f"lp_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO labeled_pairs (
+                        pair_id, pair_key, title_a, title_b, ocr_a, ocr_b, label, source,
+                        confidence, weight, domain, note, feat_blob, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_pid, pkey, r["title_a"], r["title_b"], r["ocr_a"], r["ocr_b"],
+                        r["label"], r["source"], r["confidence"], r["weight"],
+                        r["domain"], r["note"], r["feat_blob"], r["created_at"],
+                    ),
+                )
+                pairs_added += 1
+
+            # 3. Merge pending uncertain_queue pairs
+            for r in ext_queue:
+                pkey = r["pair_key"]
+                if conn.execute("SELECT 1 FROM labeled_pairs WHERE pair_key = ? AND source = 'human_feedback'", (pkey,)).fetchone():
+                    continue
+                if conn.execute("SELECT 1 FROM uncertain_queue WHERE pair_key = ?", (pkey,)).fetchone():
+                    continue
+                new_qid = f"q_{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """
+                    INSERT INTO uncertain_queue (
+                        queue_id, pair_key, title_a, title_b, ocr_a, ocr_b, img_a_url, img_b_url,
+                        pred_prob, uncertainty, ood_score, disagreement, domain, status, feat_blob, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (
+                        new_qid, pkey, r["title_a"], r["title_b"], r["ocr_a"], r["ocr_b"],
+                        r["img_a_url"], r["img_b_url"], r["pred_prob"], r["uncertainty"],
+                        r["ood_score"], r["disagreement"], r["domain"], r["feat_blob"], r["created_at"],
+                    ),
+                )
+                queue_added += 1
+
+        return {
+            "mode": "sqlite_lossless_sync",
+            "items_added": items_added,
+            "items_skipped": items_skipped,
+            "pairs_added": pairs_added,
+            "pairs_updated": pairs_updated,
+            "pairs_skipped": pairs_skipped,
+            "queue_added": queue_added,
+        }

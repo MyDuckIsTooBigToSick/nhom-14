@@ -852,15 +852,25 @@
               <span class="tag tag-ok mono" id="lrn-auto-status">Tự học: Đang bật</span>
             </div>
 
-            <div class="learning-export-bar mt-3">
-              <div>
-                <div class="clips-picker-title">Xuất tập huấn luyện tự học (ghi rõ ngày giờ thêm dữ liệu)</div>
-                <div class="panel-meta">Mở thẳng bằng Excel (UTF-8 chuẩn tiếng Việt), dùng nộp kèm báo cáo và kiểm chứng tiến hóa mô hình qua từng vòng tự học.</div>
+            <div class="learning-sync-grid mt-3">
+              <div class="learning-sync-card">
+                <div class="clips-picker-title">Xuất gói tự học gửi nhóm (ghi rõ ngày giờ thêm)</div>
+                <div class="panel-meta">Đóng gói toàn bộ sản phẩm, cặp huấn luyện (kèm vector GPU & mốc giờ) và lịch sử tự học để gửi bạn cùng nhóm hoặc nộp báo cáo.</div>
+                <div class="topbar-actions mt-2" style="flex-wrap:wrap;">
+                  <a href="/api/learning/export-bundle" class="btn btn-secondary btn-sm" id="btn-export-lrn-bundle">Xuất gói gửi nhóm (.zip)</a>
+                  <a href="/api/learning/export-pairs" class="btn btn-ghost btn-sm" id="btn-export-lrn-pairs">Tập cặp (.csv)</a>
+                  <a href="/api/learning/export-items" class="btn btn-ghost btn-sm" id="btn-export-lrn-items">Kho SP (.csv)</a>
+                </div>
               </div>
-              <div class="topbar-actions">
-                <a href="/api/learning/export-bundle" class="btn btn-secondary btn-sm" id="btn-export-lrn-bundle">Xuất trọn bộ gói tự học (.zip)</a>
-                <a href="/api/learning/export-pairs" class="btn btn-ghost btn-sm" id="btn-export-lrn-pairs">Tập cặp huấn luyện (.csv)</a>
-                <a href="/api/learning/export-items" class="btn btn-ghost btn-sm" id="btn-export-lrn-items">Kho sản phẩm đã nạp (.csv)</a>
+
+              <div class="learning-sync-card">
+                <div class="clips-picker-title">Nhập & gộp dữ liệu tự học từ máy khác (không cần server)</div>
+                <div class="panel-meta">Nhận file <code>.zip</code> / <code>.csv</code> / <code>.db</code> từ thành viên khác → tự động gộp không trùng lặp, giữ nguyên dữ liệu máy bạn và tự học nâng cấp ngay.</div>
+                <div class="sync-drop mt-2" id="lrn-import-drop" tabindex="0" role="button" aria-label="Chọn hoặc kéo thả file gói tự học để gộp">
+                  <input type="file" id="lrn-import-file" accept=".zip,.csv,.db" class="sr-only">
+                  <span id="lrn-import-label" class="panel-meta">Chọn hoặc kéo thả file <strong>.zip</strong> / <strong>.csv</strong> / <strong>.db</strong></span>
+                  <span class="btn btn-primary btn-sm" id="lrn-import-btn-label">Nhập & gộp ngay</span>
+                </div>
               </div>
             </div>
 

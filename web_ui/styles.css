@@ -2245,6 +2245,10 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .learning-sync-grid {
+    grid-template-columns: 1fr;
+  }
+
   .panel-sticky {
     position: static;
   }
@@ -2338,6 +2342,40 @@
   border-radius: var(--r-lg);
   background-color: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
+}
+
+.learning-sync-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+
+.learning-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px var(--sp-4);
+  border-radius: var(--r-lg);
+  background-color: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.sync-drop {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+  padding: 8px 12px;
+  border-radius: var(--r-md);
+  background-color: var(--bg-surface);
+  border: 1px dashed var(--border-default);
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease);
+}
+
+.sync-drop:hover,
+.sync-drop.drag-over {
+  border-color: var(--accent);
 }
 
 .auto-train-toggle {

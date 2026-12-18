@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import csv
 import io
 import json
 import random
@@ -19,6 +20,7 @@ import threading
 import time
 import urllib.request
 import uuid
+import zipfile
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -2405,6 +2407,129 @@ def api_learning_export_bundle():
         media_type="application/zip",
         headers={"Content-Disposition": f'attachment; filename="goi_tap_huan_luyen_tu_hoc_NAM_PM_{ts}.zip"'},
     )
+
+
+@app.post("/api/learning/import-bundle")
+async def api_learning_import_bundle(
+    file: UploadFile = File(...),
+    auto_train: bool = Form(True),
+):
+    """Import & merge another teammate's self-learning bundle (.zip / .db / .csv) with zero data loss and optional auto-retrain."""
+    eng = get_engine()
+    raw = await file.read()
+    fname = (file.filename or "").lower()
+    if not raw:
+        raise HTTPException(status_code=400, detail="File tải lên đang rỗng.")
+
+    merge_res: Dict[str, Any] = {}
+    if fname.endswith(".zip"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
+                names = zf.namelist()
+                db_name = next((n for n in names if n.endswith(".db")), None)
+                csv_pair_name = next((n for n in names if "cap" in n.lower() and n.endswith(".csv")), None)
+                if db_name:
+                    merge_res = eng.lake.merge_from_sqlite_bytes(zf.read(db_name))
+                elif csv_pair_name:
+                    raw = zf.read(csv_pair_name)
+                    fname = csv_pair_name.lower()
+                else:
+                    raise HTTPException(status_code=400, detail="File .zip không chứa gói đồng bộ Live Lake (.db hoặc CSV cặp huấn luyện).")
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="File .zip bị hỏng hoặc không đúng định dạng.")
+
+    if not merge_res and fname.endswith(".db"):
+        merge_res = eng.lake.merge_from_sqlite_bytes(raw)
+
+    if not merge_res and fname.endswith(".csv"):
+        text = raw.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(text))
+        added_p = skipped_p = 0
+        for row in reader:
+            ta = (row.get("San_pham_A") or row.get("title_a") or "").strip()
+            tb = (row.get("San_pham_B") or row.get("title_b") or "").strip()
+            lbl_raw = row.get("Nhan_y") if row.get("Nhan_y") is not None else row.get("label")
+            if not ta or not tb or lbl_raw is None or str(lbl_raw).strip() == "":
+                skipped_p += 1
+                continue
+            try:
+                lbl = 1 if int(float(str(lbl_raw).strip())) > 0 else 0
+            except ValueError:
+                skipped_p += 1
+                continue
+            src_txt = str(row.get("Nguon_du_lieu") or row.get("source") or "")
+            src_key = "human_feedback" if ("người" in src_txt.lower() or "human" in src_txt.lower()) else "teacher_pseudo"
+            blob = eng.build_pair_blob_from_titles(ta, tb)
+            eng.lake.submit_feedback(
+                title_a=ta,
+                title_b=tb,
+                label=lbl,
+                feat_blob=blob,
+                ocr_a=(row.get("OCR_A") or "").strip(),
+                ocr_b=(row.get("OCR_B") or "").strip(),
+                domain=(row.get("Mien_du_lieu") or "imported_csv").strip(),
+                note=(row.get("Ghi_chu") or f"Nhập từ {file.filename}").strip(),
+                source=src_key,
+                confidence=float(row.get("Do_tin_cay") or 0.9),
+                weight=2.0 if src_key == "human_feedback" else 1.0,
+            )
+            added_p += 1
+        merge_res = {
+            "mode": "csv_pairs_import",
+            "items_added": 0,
+            "items_skipped": 0,
+            "pairs_added": added_p,
+            "pairs_updated": 0,
+            "pairs_skipped": skipped_p,
+            "queue_added": 0,
+        }
+
+    if not merge_res:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ file .zip (gói tự học), .db (lake.db) hoặc .csv (tập cặp huấn luyện).")
+
+    # Sync newly merged lake items into live in-memory vector catalog too!
+    eng._index_lake_only_items()
+
+    train_res: Optional[Dict[str, Any]] = None
+    st_before_train = eng.lake.get_stats()
+    if auto_train and eng.use_v2 and REPLAY_BUFFER_PATH.exists() and st_before_train.get("total_new_pairs", 0) >= 4:
+        with eng._train_lock:
+            shadow_model = copy.deepcopy(eng.nampm_model).to(eng.device)
+            train_res = eng.lake.run_incremental_update(
+                model=shadow_model,
+                scalers=eng.scalers,
+                replay_buffer_path=REPLAY_BUFFER_PATH,
+                device=eng.device,
+                epochs=12,
+                lr=5e-4,
+                min_new_pairs=4,
+            )
+            if train_res.get("updated"):
+                eng.nampm_model.load_state_dict(shadow_model.state_dict())
+                eng.nampm_model.eval()
+                eng.model_version = train_res["version_id"]
+                eng.temperature = float(eng.nampm_model.temperature.item())
+                torch.save(
+                    {
+                        "arch": "NAMPMv2",
+                        "version_id": eng.model_version,
+                        "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
+                        "threshold": float(eng.nampm_th),
+                        "temperature": eng.temperature,
+                        "scalers": eng.scalers,
+                    },
+                    V2_LIVE_CKPT,
+                )
+            eng._last_auto_train_pairs = int(eng.lake.get_stats().get("total_new_pairs", 0))
+
+    return {
+        "filename": file.filename,
+        "merge": merge_res,
+        "train": train_res,
+        "stats": eng.lake.get_stats(),
+        "model_version": eng.model_version,
+        "catalog_size": len(eng.catalog_items),
+    }
 
 
 @app.get("/api/learning/queue")

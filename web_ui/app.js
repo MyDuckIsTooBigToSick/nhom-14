@@ -1675,6 +1675,43 @@
     }
   }
 
+  async function runImportLearningBundle(file) {
+    if (!file) return;
+    const lbl = $('lrn-import-label');
+    const btnLbl = $('lrn-import-btn-label');
+    if (lbl) lbl.textContent = `Đang gộp ${file.name} và tự học...`;
+    if (btnLbl) btnLbl.textContent = 'Đang xử lý...';
+    try {
+      const fd = new FormData();
+      fd.append('file', file, file.name);
+      fd.append('auto_train', 'true');
+      const res = await fetch('/api/learning/import-bundle', { method: 'POST', body: fd });
+      const data = await parseJsonSafe(res);
+      const m = data.merge || {};
+      const tr = data.train;
+      const box = $('lrn-update-report');
+      box.className = `audit-box mt-4 is-variant-match`;
+      const mergeLine = `Đã gộp từ ${esc(data.filename)}: +${m.items_added || 0} SP mới (bỏ qua ${m.items_skipped || 0} trùng), +${m.pairs_added || 0} cặp học mới${m.pairs_updated ? ` (nâng cấp ${m.pairs_updated} cặp)` : ''}.`;
+      const trainLine = tr && tr.updated
+        ? ` Đã tự học nâng cấp lên ${esc(tr.version_id)} (T0 AUC ${tr.t0_before.auc} → ${tr.t0_after.auc}, T_new F1 ${tr.tnew_before.f1} → ${tr.tnew_after.f1}).`
+        : (tr ? ` ${esc(tr.notes || tr.reason || '')}` : '');
+      box.innerHTML = `
+        <div class="audit-head">
+          <span>Gộp dữ liệu nhóm thành công · Tổng kho sống: ${data.stats.lake_items} SP · ${data.stats.total_new_pairs} cặp học</span>
+          <span class="mono">${esc(data.model_version)}</span>
+        </div>
+        <div class="audit-item">${mergeLine}${trainLine}</div>`;
+      showToast(`Đã gộp +${m.items_added || 0} SP, +${m.pairs_added || 0} cặp học từ ${file.name}!`);
+      await fetchLearningDashboard();
+      await fetchHealth();
+    } catch (err) {
+      showToast(err.message || 'Không thể nhập gói dữ liệu tự học');
+    } finally {
+      if (lbl) lbl.innerHTML = 'Chọn hoặc kéo thả file <strong>.zip</strong> / <strong>.csv</strong> / <strong>.db</strong>';
+      if (btnLbl) btnLbl.textContent = 'Nhập & gộp ngay';
+    }
+  }
+
   async function runAutoLearningCycle() {
     const btn = $('btn-learning-auto-cycle');
     btn.disabled = true;
@@ -1838,6 +1875,34 @@
 
     $('btn-learning-refresh')?.addEventListener('click', fetchLearningDashboard);
     $('btn-learning-auto-cycle')?.addEventListener('click', runAutoLearningCycle);
+
+    const impDrop = $('lrn-import-drop');
+    const impInput = $('lrn-import-file');
+    if (impDrop && impInput) {
+      impDrop.addEventListener('click', () => impInput.click());
+      impDrop.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          impInput.click();
+        }
+      });
+      impInput.addEventListener('change', () => {
+        if (impInput.files && impInput.files[0]) {
+          runImportLearningBundle(impInput.files[0]);
+          impInput.value = '';
+        }
+      });
+      impDrop.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        impDrop.classList.add('drag-over');
+      });
+      impDrop.addEventListener('dragleave', () => impDrop.classList.remove('drag-over'));
+      impDrop.addEventListener('drop', (e) => {
+        e.preventDefault();
+        impDrop.classList.remove('drag-over');
+        if (e.dataTransfer?.files?.[0]) runImportLearningBundle(e.dataTransfer.files[0]);
+      });
+    }
     $('btn-learning-harvest')?.addEventListener('click', runAutoHarvest);
     $('btn-learning-update')?.addEventListener('click', runContinualUpdate);
     $('chk-auto-train')?.addEventListener('change', async (e) => {
