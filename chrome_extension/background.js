@@ -20,19 +20,87 @@ async function loadBundledConfig() {
       return {
         defaultServerUrl: normalizeServerUrl(cfg.defaultServerUrl || DEFAULT_SERVER),
         cloudServerUrl: cfg.cloudServerUrl ? normalizeServerUrl(cfg.cloudServerUrl) : '',
+        discoveryUrl: String(cfg.discoveryUrl || '').trim(),
+        discoveryFallbackUrl: String(cfg.discoveryFallbackUrl || '').trim(),
       };
     }
   } catch {
     // fallback to localhost default
   }
-  return { defaultServerUrl: DEFAULT_SERVER, cloudServerUrl: '' };
+  return {
+    defaultServerUrl: DEFAULT_SERVER,
+    cloudServerUrl: '',
+    discoveryUrl: '',
+    discoveryFallbackUrl: '',
+  };
 }
 
-async function getStoredServerUrl() {
+async function discoverLiveServerUrl(force = false) {
   const cfg = await loadBundledConfig();
-  const { serverUrl = '', userCustomServer = false } = await chrome.storage.local.get({
+  if (!cfg.discoveryUrl && !cfg.discoveryFallbackUrl) return '';
+
+  const cached = await chrome.storage.local.get({ discoveredServerUrl: '', discoveredAt: 0 });
+  const ageMs = Date.now() - Number(cached.discoveredAt || 0);
+  if (!force && cached.discoveredServerUrl && ageMs < 90000) {
+    return normalizeServerUrl(cached.discoveredServerUrl);
+  }
+
+  let foundUrl = '';
+  if (cfg.discoveryUrl) {
+    try {
+      const res = await fetch(cfg.discoveryUrl, {
+        headers: { Accept: 'application/vnd.github.raw+json' },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.serverUrl) foundUrl = normalizeServerUrl(data.serverUrl);
+      }
+    } catch {
+      // fall through to raw fallback
+    }
+  }
+  if (!foundUrl && cfg.discoveryFallbackUrl) {
+    try {
+      const sep = cfg.discoveryFallbackUrl.includes('?') ? '&' : '?';
+      const res = await fetch(`${cfg.discoveryFallbackUrl}${sep}t=${Date.now()}`, { cache: 'no-store' });
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.serverUrl) foundUrl = normalizeServerUrl(data.serverUrl);
+      }
+    } catch {
+      // ignore offline
+    }
+  }
+  if (foundUrl) {
+    await chrome.storage.local.set({
+      discoveredServerUrl: foundUrl,
+      discoveredAt: Date.now(),
+    });
+    return foundUrl;
+  }
+  return cached.discoveredServerUrl ? normalizeServerUrl(cached.discoveredServerUrl) : '';
+}
+
+async function isUrlReachable(url, timeoutMs = 1500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${url}/api/health`, { signal: ctrl.signal });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getStoredServerUrl(forceDiscover = false) {
+  const cfg = await loadBundledConfig();
+  const { serverUrl = '', userCustomServer = false, discoveredServerUrl = '' } = await chrome.storage.local.get({
     serverUrl: '',
     userCustomServer: false,
+    discoveredServerUrl: '',
   });
   if (userCustomServer && serverUrl) {
     return normalizeServerUrl(serverUrl);
@@ -40,15 +108,34 @@ async function getStoredServerUrl() {
   if (cfg.cloudServerUrl) {
     return cfg.cloudServerUrl;
   }
+  if (!forceDiscover && serverUrl && serverUrl !== DEFAULT_SERVER) {
+    return normalizeServerUrl(serverUrl);
+  }
+  if (!forceDiscover && discoveredServerUrl) {
+    return normalizeServerUrl(discoveredServerUrl);
+  }
+  // Prefer localhost immediately if the user is on the host laptop itself
+  if (await isUrlReachable(DEFAULT_SERVER, 650)) {
+    return DEFAULT_SERVER;
+  }
+  const discovered = await discoverLiveServerUrl(forceDiscover);
+  if (discovered) {
+    await chrome.storage.local.set({ serverUrl: discovered, userCustomServer: false });
+    return discovered;
+  }
   return normalizeServerUrl(serverUrl || cfg.defaultServerUrl || DEFAULT_SERVER);
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
   const cfg = await loadBundledConfig();
   const cur = await chrome.storage.local.get({ clipCount: 0, serverUrl: '', userCustomServer: false });
-  const nextUrl = (cur.userCustomServer && cur.serverUrl)
+  let nextUrl = cur.userCustomServer && cur.serverUrl
     ? normalizeServerUrl(cur.serverUrl)
-    : (cfg.cloudServerUrl || normalizeServerUrl(cur.serverUrl || cfg.defaultServerUrl));
+    : (cfg.cloudServerUrl || '');
+  if (!nextUrl) {
+    const discovered = await discoverLiveServerUrl(true);
+    nextUrl = discovered || normalizeServerUrl(cur.serverUrl || cfg.defaultServerUrl);
+  }
   await chrome.storage.local.set({
     clipCount: cur.clipCount || 0,
     serverUrl: nextUrl,
@@ -66,7 +153,7 @@ async function handleClipSent(nextCount) {
 }
 
 async function proxyApiRequest(message) {
-  const serverUrl = await getStoredServerUrl();
+  let serverUrl = await getStoredServerUrl(false);
   const path = String(message.path || '');
   if (!path.startsWith('/api/')) {
     throw new Error('Đường dẫn API không hợp lệ');
@@ -79,7 +166,23 @@ async function proxyApiRequest(message) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(message.body);
   }
-  const res = await fetch(`${serverUrl}${path}`, init);
+
+  let res;
+  try {
+    res = await fetch(`${serverUrl}${path}`, init);
+  } catch (firstErr) {
+    // Auto-heal: silently re-discover latest team server URL (or localhost) and retry once!
+    const { userCustomServer = false } = await chrome.storage.local.get({ userCustomServer: false });
+    if (userCustomServer) throw firstErr;
+    const freshUrl = (await isUrlReachable(DEFAULT_SERVER, 600))
+      ? DEFAULT_SERVER
+      : await discoverLiveServerUrl(true);
+    if (!freshUrl || freshUrl === serverUrl) throw firstErr;
+    serverUrl = freshUrl;
+    await chrome.storage.local.set({ serverUrl: freshUrl, userCustomServer: false });
+    res = await fetch(`${serverUrl}${path}`, init);
+  }
+
   const text = await res.text();
   let data = null;
   try {
@@ -126,8 +229,28 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message.type === 'GET_SERVER_URL') {
     (async () => {
       try {
-        const serverUrl = await getStoredServerUrl();
+        const serverUrl = await getStoredServerUrl(Boolean(message.forceDiscover));
         sendResponse({ ok: true, serverUrl });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'DISCOVER_SERVER') {
+    (async () => {
+      try {
+        let serverUrl = '';
+        if (await isUrlReachable(DEFAULT_SERVER, 650)) {
+          serverUrl = DEFAULT_SERVER;
+        } else {
+          serverUrl = await discoverLiveServerUrl(Boolean(message.force));
+        }
+        if (serverUrl) {
+          await chrome.storage.local.set({ serverUrl, userCustomServer: false });
+        }
+        sendResponse({ ok: Boolean(serverUrl), serverUrl });
       } catch (err) {
         sendResponse({ ok: false, error: err.message });
       }

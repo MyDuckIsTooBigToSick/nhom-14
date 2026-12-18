@@ -167,7 +167,7 @@ async function loadStoredServerUrl() {
   return state.serverUrl;
 }
 
-async function checkServer() {
+async function checkServer(allowAutoDiscover = true) {
   const el = $('server-status');
   const srvBtn = $('toggle-server-btn');
   const isLocal = isLocalServerUrl(state.serverUrl);
@@ -209,6 +209,24 @@ async function checkServer() {
     }
     return true;
   } catch (err) {
+    // Zero-paste auto-discovery: silently locate the active team server URL from GitHub!
+    if (allowAutoDiscover && err?.message !== 'WAKING_UP') {
+      const { userCustomServer = false } = await chrome.storage.local.get({ userCustomServer: false });
+      if (!userCustomServer) {
+        el.textContent = 'Đang tự động tìm máy chủ nhóm...';
+        try {
+          const dResp = await chrome.runtime.sendMessage({ type: 'DISCOVER_SERVER', force: true });
+          if (dResp?.ok && dResp.serverUrl && dResp.serverUrl !== state.serverUrl) {
+            state.serverUrl = normalizeServerUrl(dResp.serverUrl);
+            syncServerUiBadges();
+            return checkServer(false);
+          }
+        } catch {
+          // fall through to offline UI
+        }
+      }
+    }
+
     state.serverReady = false;
     if (err?.message === 'WAKING_UP') {
       el.textContent = 'Đám mây đang khởi động (~20s)...';
@@ -218,15 +236,13 @@ async function checkServer() {
     }
     el.textContent = isCloud
       ? 'Đám mây đang khởi động / ngoại tuyến'
-      : (isLocal ? 'Chưa bật máy chủ (cổng 8000)' : 'Mất kết nối máy chủ nhóm');
+      : (isLocal ? 'Chưa có máy chủ nhóm đang bật' : 'Mất kết nối máy chủ nhóm');
     el.className = 'brand-sub err';
     if (srvBtn) srvBtn.classList.add('needs-attn');
     if (isCloud) {
       setStatus(`Máy chủ đám mây ${state.serverUrl} đang khởi động hoặc đang build. Chờ 20–30 giây rồi thử lại.`, 'err');
-    } else if (isLocal) {
-      setStatus('Chưa bật máy chủ trên máy này. Hãy triển khai đám mây 24/7 (Trien_Khai_Dam_May_24_7.bat) hoặc bấm nút "Máy chủ" ở góc trên để dán link nhóm.', 'err');
     } else {
-      setStatus(`Không kết nối được tới ${state.serverUrl}. Kiểm tra máy chủ chính đang bật hoặc bấm "Máy chủ" để dán link mới.`, 'err');
+      setStatus('Chưa thấy máy chủ chung nào đang mở. Một thành viên chỉ cần bấm đúp Bat_May_Chu_Chung_Cho_Nhom.bat — tiện ích của cả 4 người sẽ tự kết nối mà không cần dán link!', 'err');
     }
     return false;
   }
@@ -1119,8 +1135,12 @@ async function init() {
       saveAndConnectServer($('server-url-input').value);
     }
   });
-  $('btn-reset-server').addEventListener('click', () => {
-    saveAndConnectServer(state.bundledDefaultUrl || DEFAULT_SERVER_URL, true);
+  $('btn-reset-server').addEventListener('click', async () => {
+    await chrome.storage.local.set({ userCustomServer: false });
+    setServerPanelMsg('Đang tự động tìm máy chủ nhóm...', '');
+    const dResp = await chrome.runtime.sendMessage({ type: 'DISCOVER_SERVER', force: true });
+    const nextUrl = (dResp?.ok && dResp.serverUrl) ? dResp.serverUrl : (state.bundledDefaultUrl || DEFAULT_SERVER_URL);
+    await saveAndConnectServer(nextUrl, true);
   });
 
   $('open-workbench-btn').addEventListener('click', async () => {

@@ -28,9 +28,11 @@ checkpoints/M8_NAM_PM_v2_live.pt
 tools/
 kiem_tra_*/
 
-# Local archive bundles & tutorial videos (kept local only)
+# Local archive bundles, tutorial videos, and private cloud secrets (kept local only)
 *.zip
 video_huong_dan/
+.env.cloud
+.env.local
 
 # LaTeX build junk (keep main.pdf & .tex/.bib sources)
 report_latex/*.aux

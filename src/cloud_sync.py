@@ -25,6 +25,25 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
+def _load_local_cloud_env() -> None:
+    """Load optional gitignored `.env.cloud` so local machines auto-sync with free HF Dataset storage."""
+    env_file = Path(__file__).resolve().parent.parent / ".env.cloud"
+    if not env_file.exists():
+        return
+    try:
+        for raw_line in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and v and not os.environ.get(k):
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
 class CloudStateSync:
     """Automatic debounced state sync between local disk and a private HF Dataset."""
 
@@ -36,6 +55,7 @@ class CloudStateSync:
         clips_json_path: Path,
         debounce_sec: Optional[float] = None,
     ) -> None:
+        _load_local_cloud_env()
         self.lake_db_path = Path(lake_db_path)
         self.live_ckpt_path = Path(live_ckpt_path)
         self.versions_dir = Path(versions_dir)
@@ -101,7 +121,17 @@ class CloudStateSync:
                 remote_db = tmp_path / "lake.db"
                 if remote_db.exists() and remote_db.stat().st_size > 0:
                     self.lake_db_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(remote_db, self.lake_db_path)
+                    if self.lake_db_path.exists() and self.lake_db_path.stat().st_size > 0:
+                        from src.continual_learning import LiveDataLake
+
+                        lake_tmp = LiveDataLake(
+                            lake_dir=self.lake_db_path.parent,
+                            versions_dir=self.versions_dir,
+                        )
+                        merge_info = lake_tmp.merge_from_sqlite_bytes(remote_db.read_bytes())
+                        print(f"[CloudSync] Lossless merge from cloud lake.db: {merge_info}", flush=True)
+                    else:
+                        shutil.copy2(remote_db, self.lake_db_path)
                     restored_any = True
 
                 remote_ckpt = tmp_path / "M8_NAM_PM_v2_live.pt"

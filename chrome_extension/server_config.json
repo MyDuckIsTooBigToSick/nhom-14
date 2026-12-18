@@ -1,5 +1,6 @@
 {
   "defaultServerUrl": "http://127.0.0.1:8000",
   "cloudServerUrl": "",
-  "spacePageUrl": ""
+  "discoveryUrl": "https://api.github.com/repos/ale914065-stack/nhom14/contents/server.json?ref=live-endpoint",
+  "discoveryFallbackUrl": "https://raw.githubusercontent.com/ale914065-stack/nhom14/live-endpoint/server.json"
 }
