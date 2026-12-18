@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "NAM-PM · Gom & So Giá Shop Shopee/Lazada",
-  "version": "2.0.0",
-  "description": "Tự động quét và gom tất cả các shop bán hàng giống/tương tự trên màn hình Shopee, Lazada, Tiki thành 1 danh sách xếp từ giá rẻ nhất bằng AI NAM-PM v2.",
+  "version": "2.1.0",
+  "description": "Tự động quét và gom tất cả các shop bán hàng giống/tương tự trên màn hình Shopee, Lazada, Tiki, đồng bộ tự học trực tiếp về máy chủ chung của nhóm bằng AI NAM-PM v2.",
   "permissions": [
     "activeTab",
     "tabs",
@@ -14,7 +14,13 @@
     "https://*.lazada.vn/*",
     "https://*.tiki.vn/*",
     "http://127.0.0.1:8000/*",
-    "http://localhost:8000/*"
+    "http://localhost:8000/*",
+    "https://*.trycloudflare.com/*",
+    "https://*.ngrok-free.app/*"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "action": {
     "default_title": "NAM-PM · Xem danh sách shop tương tự",

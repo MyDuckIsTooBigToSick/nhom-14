@@ -15,6 +15,7 @@ import copy
 import csv
 import io
 import json
+import os
 import random
 import threading
 import time
@@ -31,7 +32,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -1646,12 +1647,21 @@ def serve_home():
     return FileResponse(str(index))
 
 
+def _request_origin(request: Request) -> str:
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+    if host:
+        return f"{proto}://{host}".rstrip("/")
+    return str(request.base_url).rstrip("/")
+
+
 @app.get("/api/health")
 def api_health():
     eng = get_engine()
     lake_stats = eng.lake.get_stats()
     return {
         "status": "ready",
+        "shared_ready": True,
         "device": eng.device,
         "multilingual": eng.multilingual_active,
         "use_v2": eng.use_v2,
@@ -1848,7 +1858,7 @@ class ClipIngestPayload(BaseModel):
 
 
 @app.post("/api/clips")
-def api_ingest_clip(payload: ClipIngestPayload):
+def api_ingest_clip(payload: ClipIngestPayload, request: Request):
     eng = get_engine()
     img = _decode_data_url_or_fetch(payload.image_data, payload.image_url)
     if img is None:
@@ -1872,7 +1882,7 @@ def api_ingest_clip(payload: ClipIngestPayload):
         "active_pair": eng.active_pair,
         "active_target": eng.active_target,
         "lake_stats": eng.lake.get_stats(),
-        "workbench_url": f"http://127.0.0.1:8000/?clip={clip['id']}&slot={payload.slot}",
+        "workbench_url": f"{_request_origin(request)}/?clip={clip['id']}&slot={payload.slot}",
     }
     if payload.slot == "search":
         search_res = eng.search_catalog(
@@ -1901,7 +1911,7 @@ def api_get_target():
 
 
 @app.post("/api/scan-page")
-def api_scan_live_page(payload: ScanPagePayload):
+def api_scan_live_page(payload: ScanPagePayload, request: Request):
     eng = get_engine()
     target = eng.active_target
     if payload.target_id:
@@ -1917,7 +1927,7 @@ def api_scan_live_page(payload: ScanPagePayload):
         also_save_to_catalog=payload.save_to_catalog,
         save_to_lake=payload.save_to_lake,
     )
-    res["workbench_url"] = "http://127.0.0.1:8000/?mode=live_scan"
+    res["workbench_url"] = f"{_request_origin(request)}/?mode=live_scan"
     return res
 
 
@@ -2656,7 +2666,9 @@ def api_learning_versions():
 
 def main() -> None:
     import uvicorn
-    uvicorn.run("src.web_app:app", host="127.0.0.1", port=8000, reload=False, log_level="info")
+    host = os.environ.get("NAMPM_HOST", "0.0.0.0")
+    port = int(os.environ.get("NAMPM_PORT", "8000"))
+    uvicorn.run("src.web_app:app", host=host, port=port, reload=False, log_level="info")
 
 
 if __name__ == "__main__":

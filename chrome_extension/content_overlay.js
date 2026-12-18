@@ -5,8 +5,45 @@
   if (window.__NAMPM_OVERLAY_LOADED__) return;
   window.__NAMPM_OVERLAY_LOADED__ = true;
 
-  const SERVER_URL = 'http://127.0.0.1:8000';
+  const DEFAULT_SERVER_URL = 'http://127.0.0.1:8000';
+  let activeServerUrl = DEFAULT_SERVER_URL;
   const HOST_ID = 'nampm-shopper-overlay-host';
+
+  function normalizeServerUrl(raw) {
+    let s = String(raw || '').trim();
+    if (!s) return DEFAULT_SERVER_URL;
+    if (!/^https?:\/\//i.test(s)) {
+      const isLocalLike = /^(127\.|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(s);
+      s = `${isLocalLike ? 'http' : 'https'}://${s}`;
+    }
+    return s.replace(/\/+$/, '');
+  }
+
+  async function refreshServerUrl() {
+    try {
+      const { serverUrl = DEFAULT_SERVER_URL } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER_URL });
+      activeServerUrl = normalizeServerUrl(serverUrl);
+    } catch {
+      activeServerUrl = DEFAULT_SERVER_URL;
+    }
+    if (shadowRoot) {
+      const link = shadowRoot.getElementById('ov-workbench-link');
+      if (link) link.href = `${activeServerUrl}/?view=cluster&src=clips`;
+    }
+    return activeServerUrl;
+  }
+
+  if (chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'local' && changes.serverUrl) {
+        activeServerUrl = normalizeServerUrl(changes.serverUrl.newValue);
+        if (shadowRoot) {
+          const link = shadowRoot.getElementById('ov-workbench-link');
+          if (link) link.href = `${activeServerUrl}/?view=cluster&src=clips`;
+        }
+      }
+    });
+  }
 
   const overlayState = {
     open: false,
@@ -209,7 +246,7 @@
       body,
     });
     if (!resp || !resp.ok) {
-      throw new Error(resp?.error || 'Không kết nối được tới máy chủ NAM-PM (cổng 8000).');
+      throw new Error(resp?.error || 'Không kết nối được tới máy chủ NAM-PM đã cấu hình.');
     }
     return resp.data;
   }
@@ -512,7 +549,7 @@
 
         <div class="foot">
           <span id="ov-foot-stat">AI NAM-PM v2</span>
-          <a href="${SERVER_URL}/?view=cluster&src=clips" target="_blank" rel="noopener noreferrer">Mở Workbench phân tích sâu</a>
+          <a id="ov-workbench-link" href="${esc(activeServerUrl)}/?view=cluster&src=clips" target="_blank" rel="noopener noreferrer">Mở Workbench phân tích sâu</a>
         </div>
       </aside>
     `;
@@ -642,7 +679,7 @@
       if (target && target.title) {
         tBar.classList.remove('hidden');
         const imgUrl = target.image_url?.startsWith('/clipped-img')
-          ? `${SERVER_URL}${target.image_url}`
+          ? `${activeServerUrl}${target.image_url}`
           : (target.image_data || target.image_url || '');
         root.getElementById('ov-target-img').src = imgUrl;
         root.getElementById('ov-target-t').textContent = target.title;
@@ -673,7 +710,7 @@
         content.innerHTML = `
           <div class="state-box">
             <div style="color:#f28b8f; font-weight:500;">${esc(overlayState.error)}</div>
-            <div style="font-size:11.5px;">Kiểm tra máy chủ NAM-PM cổng 8000 đang chạy hoặc cuộn xuống cho sản phẩm hiện ra rồi bấm <strong>Quét thêm</strong>.</div>
+            <div style="font-size:11.5px;">Kiểm tra máy chủ NAM-PM đang chạy (hoặc bấm nút <strong>Máy chủ</strong> trên tiện ích để cập nhật link nhóm), rồi bấm <strong>Quét thêm</strong>.</div>
           </div>`;
         return;
       }
@@ -881,7 +918,7 @@
         overlayState.mode = (cData.clusters && cData.clusters.length > 0) ? 'groups' : 'all';
       }
     } catch (err) {
-      overlayState.error = err.message || 'Không kết nối được tới máy chủ NAM-PM (cổng 8000).';
+      overlayState.error = err.message || 'Không kết nối được tới máy chủ NAM-PM đã cấu hình.';
     } finally {
       overlayState.loading = false;
       renderOverlay();
@@ -939,7 +976,10 @@
         passive_lake_only: true,
       });
       const added = Number(resp?.added || 0);
-      if (added > 0) {
+      const lakeTotal = Number(resp?.lake_stats?.lake_items || 0);
+      if (lakeTotal > 0) {
+        await chrome.storage.local.set({ autoLearnedCount: lakeTotal });
+      } else if (added > 0) {
         await chrome.storage.local.set({ autoLearnedCount: Number(autoLearnedCount || 0) + added });
       }
     } catch {
@@ -956,6 +996,7 @@
   }, 2500);
 
   (async () => {
+    await refreshServerUrl();
     try {
       const resp = await chrome.runtime.sendMessage({ type: 'CONSUME_PENDING_SCAN' });
       const pending = resp?.ok ? resp.pending : null;

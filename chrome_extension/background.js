@@ -2,11 +2,26 @@
 
 const DEFAULT_SERVER = 'http://127.0.0.1:8000';
 
+function normalizeServerUrl(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return DEFAULT_SERVER;
+  if (!/^https?:\/\//i.test(s)) {
+    const isLocalLike = /^(127\.|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(s);
+    s = `${isLocalLike ? 'http' : 'https'}://${s}`;
+  }
+  return s.replace(/\/+$/, '');
+}
+
+async function getStoredServerUrl() {
+  const { serverUrl = DEFAULT_SERVER } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER });
+  return normalizeServerUrl(serverUrl);
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   const cur = await chrome.storage.local.get({ clipCount: 0, serverUrl: DEFAULT_SERVER });
   await chrome.storage.local.set({
     clipCount: cur.clipCount || 0,
-    serverUrl: cur.serverUrl || DEFAULT_SERVER,
+    serverUrl: normalizeServerUrl(cur.serverUrl || DEFAULT_SERVER),
   });
   await chrome.action.setBadgeBackgroundColor({ color: '#e25822' });
 });
@@ -20,7 +35,7 @@ async function handleClipSent(nextCount) {
 }
 
 async function proxyApiRequest(message) {
-  const { serverUrl = DEFAULT_SERVER } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER });
+  const serverUrl = await getStoredServerUrl();
   const path = String(message.path || '');
   if (!path.startsWith('/api/')) {
     throw new Error('Đường dẫn API không hợp lệ');
@@ -70,8 +85,33 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       } catch (err) {
         sendResponse({
           ok: false,
-          error: err.message || 'Không kết nối được tới máy chủ NAM-PM cục bộ (cổng 8000).',
+          error: err.message || 'Không kết nối được tới máy chủ NAM-PM đã cấu hình.',
         });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'GET_SERVER_URL') {
+    (async () => {
+      try {
+        const serverUrl = await getStoredServerUrl();
+        sendResponse({ ok: true, serverUrl });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
+      }
+    })();
+    return true;
+  }
+
+  if (message.type === 'SET_SERVER_URL') {
+    (async () => {
+      try {
+        const serverUrl = normalizeServerUrl(message.serverUrl);
+        await chrome.storage.local.set({ serverUrl });
+        sendResponse({ ok: true, serverUrl });
+      } catch (err) {
+        sendResponse({ ok: false, error: err.message });
       }
     })();
     return true;

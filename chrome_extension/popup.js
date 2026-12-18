@@ -1,8 +1,9 @@
 'use strict';
 
-const SERVER_URL = 'http://127.0.0.1:8000';
+const DEFAULT_SERVER_URL = 'http://127.0.0.1:8000';
 
 const state = {
+  serverUrl: DEFAULT_SERVER_URL,
   tabId: null,
   extracted: {
     title: '',
@@ -80,28 +81,105 @@ function buildCleanSearchKeyword(rawTitle) {
   return words.slice(0, 5).join(' ');
 }
 
+function normalizeServerUrl(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return DEFAULT_SERVER_URL;
+  if (!/^https?:\/\//i.test(s)) {
+    const isLocalLike = /^(127\.|localhost|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(s);
+    s = `${isLocalLike ? 'http' : 'https'}://${s}`;
+  }
+  return s.replace(/\/+$/, '');
+}
+
+function isLocalServerUrl(url) {
+  return /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(String(url || '').trim());
+}
+
+function resolveWorkbenchUrl(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return state.serverUrl;
+  if (s.startsWith('/')) return `${state.serverUrl}${s}`;
+  if (/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i.test(s)) {
+    return s.replace(/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?/i, state.serverUrl);
+  }
+  return s;
+}
+
+function setServerPanelMsg(msg, kind = '') {
+  const el = $('server-panel-msg');
+  if (!el) return;
+  if (!msg) {
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = msg;
+  el.className = `server-panel-msg${kind ? ` ${kind}` : ''}`;
+}
+
+function syncServerUiBadges() {
+  const isLocal = isLocalServerUrl(state.serverUrl);
+  const badge = $('server-mode-badge');
+  const inp = $('server-url-input');
+  if (inp) inp.value = state.serverUrl;
+  if (badge) {
+    badge.textContent = isLocal ? 'Máy cá nhân' : 'Máy chủ nhóm';
+    badge.className = `tag${isLocal ? '' : ' tag-ok'}`;
+  }
+}
+
+async function loadStoredServerUrl() {
+  const { serverUrl = DEFAULT_SERVER_URL } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER_URL });
+  state.serverUrl = normalizeServerUrl(serverUrl);
+  syncServerUiBadges();
+  return state.serverUrl;
+}
+
 async function checkServer() {
   const el = $('server-status');
+  const srvBtn = $('toggle-server-btn');
+  const isLocal = isLocalServerUrl(state.serverUrl);
+  el.textContent = isLocal ? 'Đang kết nối AI cục bộ...' : 'Đang kết nối máy chủ nhóm...';
+  el.className = 'brand-sub';
+
   try {
     const [hRes, tRes] = await Promise.all([
-      fetch(`${SERVER_URL}/api/health`),
-      fetch(`${SERVER_URL}/api/target`),
+      fetch(`${state.serverUrl}/api/health`),
+      fetch(`${state.serverUrl}/api/target`),
     ]);
     if (!hRes.ok) throw new Error('offline');
     const data = await hRes.json();
     state.serverReady = true;
-    el.textContent = `Sẵn sàng · NAM-PM ${data.use_v2 ? 'v2' : 'v1'} (${data.device.toUpperCase()})`;
+    const prefix = isLocal ? 'Sẵn sàng' : 'Máy chủ nhóm';
+    const lakeItems = Number(data.lake_stats?.lake_items || 0);
+    const lakePairs = Number(data.lake_stats?.total_new_pairs || 0);
+    el.textContent = `${prefix} · NAM-PM ${data.use_v2 ? 'v2' : 'v1'} (${data.device.toUpperCase()})`;
     el.className = 'brand-sub ok';
+    if (srvBtn) srvBtn.classList.remove('needs-attn');
+    setStatus('');
+
+    const badge = $('auto-learn-count');
+    const enabled = await getAutoLearnEnabled();
+    if (badge && enabled && (lakeItems > 0 || lakePairs > 0)) {
+      badge.textContent = `${lakeItems} SP · ${lakePairs} cặp`;
+      badge.className = 'tag mono tag-ok';
+    }
 
     if (tRes.ok) {
       const tData = await tRes.json();
       state.activeTarget = tData.target || null;
     }
+    return true;
   } catch {
     state.serverReady = false;
-    el.textContent = 'Chưa bật máy chủ cục bộ (cổng 8000)';
+    el.textContent = isLocal ? 'Chưa bật máy chủ (cổng 8000)' : 'Mất kết nối máy chủ nhóm';
     el.className = 'brand-sub err';
-    setStatus('Hãy mở file Mo_App_ThucTe_Nhom14.bat trên máy để bật AI NAM-PM.', 'err');
+    if (srvBtn) srvBtn.classList.add('needs-attn');
+    if (isLocal) {
+      setStatus('Chưa bật máy chủ trên máy này. Bấm đúp Bat_May_Chu_Chung_Cho_Nhom.bat, hoặc bấm nút "Máy chủ" ở góc trên để dán link nhóm.', 'err');
+    } else {
+      setStatus(`Không kết nối được tới ${state.serverUrl}. Kiểm tra máy chủ chính đang bật hoặc bấm "Máy chủ" để dán link mới.`, 'err');
+    }
+    return false;
   }
 }
 
@@ -443,7 +521,7 @@ function renderShopRowHtml(item, idx, targetPriceNum, isConflict = false) {
   const pNum = item.price_num || parsePriceNum(item.price);
   const pTxt = formatVnd(pNum, item.price);
   let imgSrc = item.raw_image_url || item.image_url || '';
-  if (imgSrc.startsWith('/')) imgSrc = `${SERVER_URL}${imgSrc}`;
+  if (imgSrc.startsWith('/')) imgSrc = `${state.serverUrl}${imgSrc}`;
 
   const isBest = !isConflict && idx === 0 && state.sortBy === 'price' && Boolean(pNum);
   let saveTag = '';
@@ -461,7 +539,7 @@ function renderShopRowHtml(item, idx, targetPriceNum, isConflict = false) {
   const reasonHtml = isConflict && item.sku_audit?.conflicts?.length
     ? `<div class="shop-reason">${esc(item.sku_audit.conflicts.map((c) => `${c.title}: ${c.detail}`).join(' · '))}</div>`
     : '';
-  const href = item.page_url && item.page_url.startsWith('http') ? item.page_url : `${SERVER_URL}/`;
+  const href = item.page_url && item.page_url.startsWith('http') ? item.page_url : `${state.serverUrl}/`;
 
   return `
     <a class="shop-row${isBest ? ' is-best' : ''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">
@@ -639,7 +717,7 @@ async function runAutoScreenAnalysis(forceClusterOnly = false) {
     if (!forceClusterOnly && state.activeTarget?.id) {
       $('active-target-box').classList.remove('hidden');
       $('active-target-title').textContent = state.activeTarget.title;
-      const res = await fetch(`${SERVER_URL}/api/scan-page`, {
+      const res = await fetch(`${state.serverUrl}/api/scan-page`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -657,7 +735,7 @@ async function runAutoScreenAnalysis(forceClusterOnly = false) {
       await recordAutoLearnStats(data.lake_ingested);
     } else {
       $('active-target-box').classList.add('hidden');
-      const res = await fetch(`${SERVER_URL}/api/cluster/live-items`, {
+      const res = await fetch(`${state.serverUrl}/api/cluster/live-items`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ items, save_to_lake: saveToLake }),
@@ -683,7 +761,7 @@ async function ensureScreenGroupsLoaded() {
   state.screenTab = 'groups';
   renderScreenResults();
   try {
-    const res = await fetch(`${SERVER_URL}/api/cluster/live-items`, {
+    const res = await fetch(`${state.serverUrl}/api/cluster/live-items`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: state.extracted.batch_items || [] }),
@@ -703,7 +781,7 @@ async function saveCurrentProduct(slot = 'target') {
   if (variant && !title.toLowerCase().includes(variant.toLowerCase())) {
     title = `${title} [Phân loại: ${variant}]`.trim();
   }
-  const res = await fetch(`${SERVER_URL}/api/clips`, {
+  const res = await fetch(`${state.serverUrl}/api/clips`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -746,7 +824,7 @@ async function runInstantMatchesForSingleProduct() {
 
     if (pageCards.length >= 2 && targetObj?.id) {
       const saveToLake = await getAutoLearnEnabled();
-      const sRes = await fetch(`${SERVER_URL}/api/scan-page`, {
+      const sRes = await fetch(`${state.serverUrl}/api/scan-page`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -939,9 +1017,65 @@ async function extractAndBoot() {
   }
 }
 
+async function saveAndConnectServer(rawUrl) {
+  const normalized = normalizeServerUrl(rawUrl);
+  try {
+    const parsed = new URL(normalized);
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new Error('Chỉ hỗ trợ địa chỉ http:// hoặc https://');
+    }
+    if (chrome.permissions?.request) {
+      try {
+        await chrome.permissions.request({ origins: [`${parsed.origin}/*`] });
+      } catch {
+        // Already granted in host_permissions or browser skipped prompt
+      }
+    }
+  } catch (err) {
+    setServerPanelMsg(`Địa chỉ không hợp lệ: ${err.message}`, 'err');
+    return;
+  }
+
+  state.serverUrl = normalized;
+  await chrome.storage.local.set({ serverUrl: normalized });
+  syncServerUiBadges();
+  setServerPanelMsg('Đang kiểm tra kết nối tới máy chủ...', '');
+  const ok = await checkServer();
+  if (ok) {
+    setServerPanelMsg(`Đã kết nối tới ${normalized}. Mọi lượt lướt Shopee/Lazada sẽ tự gửi về đây!`, 'ok');
+    await extractAndBoot();
+  } else {
+    setServerPanelMsg(`Đã lưu ${normalized} nhưng chưa kết nối được — kiểm tra máy chủ đang mở.`, 'err');
+  }
+}
+
 async function init() {
+  await loadStoredServerUrl();
+
+  $('toggle-server-btn').addEventListener('click', () => {
+    const panel = $('server-panel');
+    const isHidden = panel.classList.toggle('hidden');
+    $('toggle-server-btn').classList.toggle('active', !isHidden);
+    if (!isHidden) {
+      $('server-url-input').focus();
+      $('server-url-input').select();
+    }
+  });
+  $('btn-save-server').addEventListener('click', () => {
+    saveAndConnectServer($('server-url-input').value);
+  });
+  $('server-url-input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      saveAndConnectServer($('server-url-input').value);
+    }
+  });
+  $('btn-reset-server').addEventListener('click', () => {
+    saveAndConnectServer(DEFAULT_SERVER_URL);
+  });
+
   $('open-workbench-btn').addEventListener('click', async () => {
-    await chrome.tabs.create({ url: SERVER_URL });
+    await chrome.tabs.create({ url: state.serverUrl });
   });
   $('btn-find-shopee').addEventListener('click', () => launchOneClickShopList('Shopee'));
   $('btn-find-lazada').addEventListener('click', () => launchOneClickShopList('Lazada'));
@@ -977,7 +1111,7 @@ async function init() {
     if (!state.serverReady) return;
     try {
       const data = await saveCurrentProduct('A');
-      await chrome.tabs.create({ url: data.workbench_url });
+      await chrome.tabs.create({ url: resolveWorkbenchUrl(data.workbench_url) });
     } catch (err) {
       setStatus(err.message, 'err');
     }
@@ -987,7 +1121,7 @@ async function init() {
     if (!state.serverReady) return;
     try {
       const data = await saveCurrentProduct('B');
-      await chrome.tabs.create({ url: data.workbench_url });
+      await chrome.tabs.create({ url: resolveWorkbenchUrl(data.workbench_url) });
     } catch (err) {
       setStatus(err.message, 'err');
     }
@@ -996,7 +1130,7 @@ async function init() {
   $('btn-open-cluster').addEventListener('click', async () => {
     if (state.serverReady && state.extracted.batch_items?.length >= 2) {
       try {
-        await fetch(`${SERVER_URL}/api/clips/batch`, {
+        await fetch(`${state.serverUrl}/api/clips/batch`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ items: state.extracted.batch_items }),
@@ -1005,7 +1139,7 @@ async function init() {
         // continue opening Workbench
       }
     }
-    await chrome.tabs.create({ url: `${SERVER_URL}/?view=cluster&src=clips` });
+    await chrome.tabs.create({ url: `${state.serverUrl}/?view=cluster&src=clips` });
   });
 
   // Safe Opt-In Passive Auto-Learning toggle (stored in chrome.storage.local)

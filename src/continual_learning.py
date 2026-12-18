@@ -146,8 +146,9 @@ class LiveDataLake:
 
     @contextmanager
     def _connect(self):
-        conn = sqlite3.connect(str(self.db_path), timeout=15)
+        conn = sqlite3.connect(str(self.db_path), timeout=20)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 20000")
         try:
             yield conn
             conn.commit()
@@ -159,6 +160,8 @@ class LiveDataLake:
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS items (

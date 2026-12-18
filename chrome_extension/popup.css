@@ -79,6 +79,13 @@ body {
 .brand-sub.ok { color: var(--ok); }
 .brand-sub.err { color: var(--err); }
 
+.head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
 .btn-link {
   background: none;
   border: 0;
@@ -90,10 +97,60 @@ body {
   cursor: pointer;
 }
 
-.btn-link:hover {
+.btn-link:hover,
+.btn-link.active {
   color: var(--text-primary);
   background-color: var(--bg-raised);
 }
+
+.btn-link.needs-attn {
+  color: #f5b942;
+}
+
+.server-panel {
+  padding: 10px 14px;
+  background-color: #121214;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.server-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.server-panel-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.server-panel-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.server-panel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.server-panel-msg {
+  font-size: 11px;
+  line-height: 1.38;
+  color: var(--text-secondary);
+}
+
+.server-panel-msg.ok { color: var(--ok); }
+.server-panel-msg.err { color: #f28b8f; }
 
 .btn-xs {
   font-size: 11px;

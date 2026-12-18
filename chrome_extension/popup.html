@@ -21,8 +21,27 @@
         <div class="brand-sub" id="server-status">Đang kết nối AI cục bộ...</div>
       </div>
     </div>
-    <button type="button" class="btn-link" id="open-workbench-btn">Workbench</button>
+    <div class="head-actions">
+      <button type="button" class="btn-link" id="toggle-server-btn" title="Đổi địa chỉ máy chủ chung của nhóm">Máy chủ</button>
+      <button type="button" class="btn-link" id="open-workbench-btn">Workbench</button>
+    </div>
   </header>
+
+  <section id="server-panel" class="server-panel hidden" aria-label="Cài đặt máy chủ chung của nhóm">
+    <div class="server-panel-head">
+      <span class="server-panel-title">Địa chỉ máy chủ chung của nhóm</span>
+      <span class="tag" id="server-mode-badge">Máy cá nhân</span>
+    </div>
+    <p class="server-panel-hint">
+      Dán link <span class="mono">https://....trycloudflare.com</span> từ máy chủ chính: cả 4 thành viên lướt Shopee/Lazada đều tự đổ dữ liệu về chung 1 kho và tự học ngay lập tức (không cần xuất/gộp file).
+    </p>
+    <input type="url" id="server-url-input" class="input mono" placeholder="https://xxxx.trycloudflare.com hoặc http://127.0.0.1:8000" autocomplete="off" spellcheck="false">
+    <div class="server-panel-actions">
+      <button type="button" class="btn btn-primary btn-sm" id="btn-save-server">Lưu & kết nối</button>
+      <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-server">Về máy cá nhân</button>
+    </div>
+    <div id="server-panel-msg" class="server-panel-msg hidden" role="status" aria-live="polite"></div>
+  </section>
 
   <main class="body">
     <!-- MODE A: Multi-Product Screen (Shopee/Lazada Search, Category, Shop page) -->
