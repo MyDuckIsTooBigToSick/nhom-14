@@ -715,7 +715,13 @@
       if (overlayState.mode === 'matches') {
         const list = sortItemsList(matched);
         root.getElementById('ov-sub').textContent = `Tìm thấy ${matched.length} / ${allScored.length} shop bán cùng sản phẩm`;
-        root.getElementById('ov-foot-stat').textContent = `Quét ${allScored.length} shop trong ${overlayState.scanData?.elapsed_ms || '--'} ms`;
+        const li = overlayState.scanData?.lake_ingested;
+        const learnTxt = li && li.enabled
+          ? (li.auto_retrain_triggered
+            ? ` · Đang tự học nâng cấp AI (${li.lake_total} SP)`
+            : ` · Kho học: ${li.lake_total} SP (+${li.pairs_added} cặp)`)
+          : '';
+        root.getElementById('ov-foot-stat').textContent = `Quét ${allScored.length} shop (${overlayState.scanData?.elapsed_ms || '--'} ms)${learnTxt}`;
         if (!list.length) {
           content.innerHTML = `
             <div class="state-box">
@@ -855,16 +861,21 @@
         return;
       }
 
+      const { autoLearnEnabled = true } = await chrome.storage.local.get({ autoLearnEnabled: true });
       if (target && target.id) {
         const data = await apiCall('POST', '/api/scan-page', {
           target_id: target.id,
           items,
           save_to_catalog: false,
+          save_to_lake: Boolean(autoLearnEnabled),
         });
         overlayState.scanData = data;
         overlayState.mode = data.matched_count > 0 ? 'matches' : 'all';
       } else {
-        const cData = await apiCall('POST', '/api/cluster/live-items', { items });
+        const cData = await apiCall('POST', '/api/cluster/live-items', {
+          items,
+          save_to_lake: Boolean(autoLearnEnabled),
+        });
         overlayState.clusterData = cData;
         overlayState.scanData = null;
         overlayState.mode = (cData.clusters && cData.clusters.length > 0) ? 'groups' : 'all';

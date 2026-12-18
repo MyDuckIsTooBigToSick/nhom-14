@@ -1517,23 +1517,128 @@
     }
   }
 
+  function fmtIsoVn(isoStr) {
+    if (!isoStr) return '--';
+    const m = String(isoStr).match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2}:\d{2})/);
+    if (m) return `${m[3]}/${m[2]}/${m[1]} ${m[4]}`;
+    return String(isoStr);
+  }
+
   async function fetchLearningDashboard() {
     try {
-      const [sRes, qRes] = await Promise.all([
+      const [sRes, qRes, pRes] = await Promise.all([
         fetch('/api/learning/status'),
         fetch('/api/learning/queue?limit=25'),
+        fetch('/api/learning/pairs?limit=40'),
       ]);
       const st = await parseJsonSafe(sRes);
       const qd = await parseJsonSafe(qRes);
+      const pd = await parseJsonSafe(pRes);
 
-      $('lrn-kpi-items').textContent = String(st.stats.lake_items || 0);
-      $('lrn-kpi-human').textContent = String(st.stats.human_feedback_pairs || 0);
-      $('lrn-kpi-pseudo').textContent = String(st.stats.teacher_pseudo_pairs || 0);
-      $('lrn-kpi-queue').textContent = String(st.stats.pending_uncertain_queue || 0);
+      const s = st.stats || {};
+      $('lrn-kpi-items').textContent = String(s.lake_items || 0);
+      $('lrn-kpi-total-pairs').textContent = `${s.total_new_pairs || 0} (${s.positive_pairs || 0}+ / ${s.negative_pairs || 0}-)`;
+      $('lrn-kpi-src-split').textContent = `${s.teacher_pseudo_pairs || 0} / ${s.human_feedback_pairs || 0}`;
+      $('lrn-kpi-queue').textContent = String(s.pending_uncertain_queue || 0);
       $('lrn-kpi-ver').textContent = `${st.model_version} (T=${st.temperature})`;
-      const lBadge = $('nav-learning-count');
-      if (lBadge) lBadge.textContent = String(st.stats.pending_uncertain_queue || 0);
 
+      const chkAuto = $('chk-auto-train');
+      if (chkAuto) chkAuto.checked = Boolean(st.auto_train_enabled);
+      const deltaEl = $('lrn-delta-target');
+      if (deltaEl) deltaEl.textContent = String(st.auto_train_delta_pairs || 8);
+      const autoSt = $('lrn-auto-status');
+      if (autoSt) {
+        if (st.auto_train_in_progress) {
+          autoSt.textContent = 'Đang tự huấn luyện ngầm trên GPU...';
+          autoSt.className = 'tag tag-warn mono';
+        } else if (st.auto_train_enabled) {
+          autoSt.textContent = `Tự học: Bật · Tích ${st.pairs_since_last_auto_train || 0}/${st.auto_train_delta_pairs || 8} cặp tới vòng kế`;
+          autoSt.className = 'tag tag-ok mono';
+        } else {
+          autoSt.textContent = 'Tự học ngầm: Đang tắt';
+          autoSt.className = 'tag mono';
+        }
+      }
+
+      const lBadge = $('nav-learning-count');
+      if (lBadge) lBadge.textContent = String(s.pending_uncertain_queue || 0);
+
+      // 1. Model Version Evolution History (with exact timestamps!)
+      const vBox = $('lrn-versions-box');
+      const vers = st.versions || [];
+      if (!vers.length) {
+        vBox.innerHTML = '<p class="panel-meta">Chưa có vòng lặp nâng cấp nào (đang chạy bản gốc M8_NAM_PM_v2). Hãy bấm <strong>Chạy 1 vòng tự học ngay</strong> ở trên hoặc lướt Shopee để hệ thống tự tích đủ 8 cặp mới.</p>';
+      } else {
+        vBox.innerHTML = `
+          <table class="cue-table">
+            <thead>
+              <tr>
+                <th>Ngày giờ cập nhật</th>
+                <th>Phiên bản</th>
+                <th>Dữ liệu (Người / Tự học)</th>
+                <th class="num-col">T0 AUC (Trước → Sau)</th>
+                <th class="num-col">T_new F1 (Trước → Sau)</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${vers
+                .map(
+                  (v) => `
+                <tr>
+                  <td class="mono">${esc(fmtIsoVn(v.created_at))}</td>
+                  <td class="mono">${esc(v.version_id)}</td>
+                  <td class="mono">${v.n_human_pairs} / ${v.n_pseudo_pairs} (+${v.n_replay_pairs} replay)</td>
+                  <td class="mono">${Number(v.t0_auc_before).toFixed(3)} → ${Number(v.t0_auc_after).toFixed(3)}</td>
+                  <td class="mono">${Number(v.tnew_f1_before).toFixed(3)} → ${Number(v.tnew_f1_after).toFixed(3)}</td>
+                  <td><span class="tag ${v.promoted ? 'tag-ok' : 'tag-err'}">${v.promoted ? 'Đã phê duyệt' : 'Từ chối (An toàn)'}</span></td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>`;
+      }
+
+      // 2. Timestamped Accumulated Training Pairs Log
+      const pBox = $('lrn-pairs-box');
+      const pairs = pd.pairs || [];
+      if (!pairs.length) {
+        pBox.innerHTML = '<p class="panel-meta">Chưa có cặp huấn luyện nào trong Live Data Lake. Khi bạn lướt Shopee/Lazada hoặc bấm Tự thu thập cặp, dữ liệu sẽ tự hiện tại đây kèm ngày giờ.</p>';
+      } else {
+        pBox.innerHTML = `
+          <div class="pairs-table-wrap">
+            <table class="cue-table">
+              <thead>
+                <tr>
+                  <th style="width:142px;">Ngày giờ thêm</th>
+                  <th>Cặp sản phẩm huấn luyện (A ↔ B)</th>
+                  <th style="width:124px;">Nhãn</th>
+                  <th style="width:118px;">Nguồn</th>
+                  <th class="num-col" style="width:76px;">Tin cậy</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${pairs
+                  .map(
+                    (p) => `
+                  <tr>
+                    <td class="mono" style="white-space:nowrap; font-size:11.5px;">${esc(p.created_at_vn || fmtIsoVn(p.created_at))}</td>
+                    <td style="font-size:12px;">
+                      <div>${esc(p.title_a)}</div>
+                      <div style="color:var(--text-secondary); margin-top:2px;"><span style="color:var(--accent)">↔</span> ${esc(p.title_b)}</div>
+                    </td>
+                    <td><span class="tag ${Number(p.label) === 1 ? 'tag-ok' : 'tag-err'}" style="white-space:nowrap;">${Number(p.label) === 1 ? 'Cùng SP (1)' : 'Khác SP (0)'}</span></td>
+                    <td><span class="tag" style="white-space:nowrap;">${p.source === 'human_feedback' ? 'Người dạy' : 'Tự học'}</span></td>
+                    <td class="mono">${pct(p.confidence)}</td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+            </table>
+          </div>`;
+      }
+
+      // 3. Active Learning Queue
       const qList = $('lrn-queue-list');
       const qEmpty = $('lrn-queue-empty');
       const items = qd.queue || [];
@@ -1549,10 +1654,11 @@
             <div class="row-info">
               <div class="row-title">${esc(q.title_a)} <span style="color:var(--accent)">↔</span> ${esc(q.title_b)}</div>
               <div class="row-meta">
+                <span class="mono" style="font-size:11px;">${esc(fmtIsoVn(q.created_at))}</span>
+                <span>·</span>
                 <span class="tag mono">Dự đoán ${pct(q.pred_prob)}</span>
                 <span class="tag tag-warn mono">Bất định ${pct(q.uncertainty)}</span>
                 <span class="tag mono">OOD ${pct(q.ood_score)}</span>
-                <span>${esc(q.domain)}</span>
               </div>
             </div>
             <div class="clip-actions">
@@ -1564,41 +1670,41 @@
           )
           .join('');
       }
-
-      const vBox = $('lrn-versions-box');
-      const vers = st.versions || [];
-      if (!vers.length) {
-        vBox.innerHTML = '<p class="panel-meta">Chưa có bản cập nhật học liên tục nào (đang chạy bản huấn luyện gốc M8_NAM_PM_v2).</p>';
-      } else {
-        vBox.innerHTML = `
-          <table class="cue-table">
-            <thead>
-              <tr>
-                <th>Phiên bản</th>
-                <th>Dữ liệu mới (Người / Teacher)</th>
-                <th class="num-col">T0 AUC (Trước → Sau)</th>
-                <th class="num-col">T_new F1 (Trước → Sau)</th>
-                <th>Trạng thái</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${vers
-                .map(
-                  (v) => `
-                <tr>
-                  <td class="mono">${esc(v.version_id)}</td>
-                  <td class="mono">${v.n_human_pairs} / ${v.n_pseudo_pairs} (+${v.n_replay_pairs} replay)</td>
-                  <td class="mono">${Number(v.t0_auc_before).toFixed(3)} → ${Number(v.t0_auc_after).toFixed(3)}</td>
-                  <td class="mono">${Number(v.tnew_f1_before).toFixed(3)} → ${Number(v.tnew_f1_after).toFixed(3)}</td>
-                  <td><span class="tag ${v.promoted ? 'tag-ok' : 'tag-err'}">${v.promoted ? 'Đã phê duyệt' : 'Từ chối (An toàn)'}</span></td>
-                </tr>`
-                )
-                .join('')}
-            </tbody>
-          </table>`;
-      }
     } catch (err) {
       showToast(err.message || 'Lỗi tải trạng thái Học liên tục');
+    }
+  }
+
+  async function runAutoLearningCycle() {
+    const btn = $('btn-learning-auto-cycle');
+    btn.disabled = true;
+    btn.textContent = 'Đang tự thu thập & huấn luyện...';
+    try {
+      const res = await fetch('/api/learning/auto-cycle', { method: 'POST' });
+      const data = await parseJsonSafe(res);
+      const box = $('lrn-update-report');
+      box.className = `audit-box mt-4${data.updated ? ' is-variant-match' : ''}`;
+      const h = data.harvest || {};
+      const harvTxt = `Tự thu thập mới: +${h.harvested_total || 0} cặp (${h.harvested_pos || 0} dương, ${h.harvested_neg || 0} âm khó)`;
+      if (data.updated) {
+        box.innerHTML = `
+          <div class="audit-head">
+            <span>Hoàn tất vòng tự học · Nâng cấp lên ${esc(data.version_id)} (${data.elapsed_sec}s)</span>
+            <span class="mono">Temp=${data.temperature}</span>
+          </div>
+          <div class="audit-item">${harvTxt} · T0 AUC: ${data.t0_before.auc} → ${data.t0_after.auc} (không quên T0) · Dữ liệu mới F1: ${data.tnew_before.f1} → ${data.tnew_after.f1}</div>`;
+        showToast(`Đã hoàn tất vòng tự học & nâng cấp lên ${data.version_id}!`);
+      } else {
+        box.innerHTML = `<div class="audit-item">${harvTxt} · ${esc(data.reason || data.notes || 'Chưa cần nâng cấp thêm')}</div>`;
+        showToast(data.reason || data.notes || 'Đã thu thập cặp mới');
+      }
+      await fetchLearningDashboard();
+      await fetchHealth();
+    } catch (err) {
+      showToast(err.message || 'Lỗi khi chạy vòng tự học');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Chạy 1 vòng tự học ngay';
     }
   }
 
@@ -1731,8 +1837,23 @@
     });
 
     $('btn-learning-refresh')?.addEventListener('click', fetchLearningDashboard);
+    $('btn-learning-auto-cycle')?.addEventListener('click', runAutoLearningCycle);
     $('btn-learning-harvest')?.addEventListener('click', runAutoHarvest);
     $('btn-learning-update')?.addEventListener('click', runContinualUpdate);
+    $('chk-auto-train')?.addEventListener('change', async (e) => {
+      try {
+        const res = await fetch('/api/learning/auto-config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: e.target.checked, delta_pairs: 8 }),
+        });
+        await parseJsonSafe(res);
+        showToast(e.target.checked ? 'Đã bật tự động huấn luyện ngầm mỗi +8 cặp mới' : 'Đã tắt tự động huấn luyện ngầm');
+        await fetchLearningDashboard();
+      } catch (err) {
+        showToast(err.message || 'Không thể lưu cài đặt tự học');
+      }
+    });
     $('btn-learning-rollback-base')?.addEventListener('click', async () => {
       try {
         const res = await fetch('/api/learning/rollback', {

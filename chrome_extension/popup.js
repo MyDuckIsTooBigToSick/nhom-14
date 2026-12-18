@@ -525,7 +525,15 @@ function renderScreenResults() {
 
   if (state.screenTab === 'matches') {
     const list = sortList(matched);
-    $('screen-sub').textContent = `Tìm thấy ${matched.length} / ${allScored.length} shop bán cùng món · ${state.scanData?.elapsed_ms || '--'} ms`;
+    const li = state.scanData?.lake_ingested;
+    const learnNote = li && li.enabled
+      ? (li.auto_retrain_triggered
+        ? ` · Đã nạp ${li.lake_total} SP & đang tự học nâng cấp AI!`
+        : (li.items_added > 0 || li.pairs_added > 0
+          ? ` · Đã tự nạp +${li.items_added} SP, +${li.pairs_added} cặp học`
+          : ` · Kho học: ${li.lake_total} SP (${li.pairs_total} cặp)`))
+      : '';
+    $('screen-sub').textContent = `Tìm thấy ${matched.length} / ${allScored.length} shop bán cùng món${learnNote}`;
     if (!list.length) {
       container.innerHTML = `
         <div class="state-card">
@@ -602,12 +610,30 @@ function renderScreenResults() {
   }
 }
 
+async function getAutoLearnEnabled() {
+  const { autoLearnEnabled = true } = await chrome.storage.local.get({ autoLearnEnabled: true });
+  return Boolean(autoLearnEnabled);
+}
+
+async function recordAutoLearnStats(lakeIngested) {
+  if (!lakeIngested || !lakeIngested.enabled) return;
+  const badge = $('auto-learn-count');
+  if (badge) {
+    badge.textContent = lakeIngested.auto_retrain_triggered
+      ? 'Đang tự học!'
+      : `${lakeIngested.lake_total} SP · ${lakeIngested.pairs_total} cặp`;
+    badge.className = 'tag mono tag-ok';
+  }
+  await chrome.storage.local.set({ autoLearnedCount: Number(lakeIngested.lake_total || 0) });
+}
+
 async function runAutoScreenAnalysis(forceClusterOnly = false) {
   const items = state.extracted.batch_items || [];
   if (!state.serverReady || items.length < 2) return;
 
   $('screen-results').innerHTML = '<div class="state-card"><span class="spinner"></span><div>Đang quét tất cả shop trên màn hình bằng NAM-PM v2...</div></div>';
   $('screen-title').textContent = `${items.length} shop trên màn hình ${state.extracted.source}`;
+  const saveToLake = await getAutoLearnEnabled();
 
   try {
     if (!forceClusterOnly && state.activeTarget?.id) {
@@ -620,6 +646,7 @@ async function runAutoScreenAnalysis(forceClusterOnly = false) {
           target_id: state.activeTarget.id,
           items,
           save_to_catalog: false,
+          save_to_lake: saveToLake,
         }),
       });
       const data = await res.json();
@@ -627,18 +654,20 @@ async function runAutoScreenAnalysis(forceClusterOnly = false) {
       state.scanData = data;
       state.clusterData = null;
       state.screenTab = data.matched_count > 0 ? 'matches' : 'all';
+      await recordAutoLearnStats(data.lake_ingested);
     } else {
       $('active-target-box').classList.add('hidden');
       const res = await fetch(`${SERVER_URL}/api/cluster/live-items`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items, save_to_lake: saveToLake }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'Gom nhóm thất bại');
       state.scanData = null;
       state.clusterData = data;
       state.screenTab = (data.clusters && data.clusters.length > 0) ? 'groups' : 'all';
+      await recordAutoLearnStats(data.lake_ingested);
     }
     renderScreenResults();
   } catch (err) {
@@ -716,6 +745,7 @@ async function runInstantMatchesForSingleProduct() {
     let filteredOtherBrands = 0;
 
     if (pageCards.length >= 2 && targetObj?.id) {
+      const saveToLake = await getAutoLearnEnabled();
       const sRes = await fetch(`${SERVER_URL}/api/scan-page`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -723,11 +753,13 @@ async function runInstantMatchesForSingleProduct() {
           target_id: targetObj.id,
           items: pageCards,
           save_to_catalog: false,
+          save_to_lake: saveToLake,
         }),
       });
       if (sRes.ok) {
         const sData = await sRes.json();
         state.singleScanData = sData;
+        await recordAutoLearnStats(sData.lake_ingested);
         const allPage = sData.results || [];
         const exactPage = allPage.filter((r) => r.is_exact_match === true || r.is_match === true);
         filteredOtherBrands = allPage.length - exactPage.length;

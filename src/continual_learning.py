@@ -16,12 +16,14 @@ Eliminates static dependency on the initial training set (T0) by providing:
 
 from __future__ import annotations
 
+import csv
 import hashlib
 import io
 import json
 import sqlite3
 import time
 import uuid
+import zipfile
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -717,7 +719,15 @@ class LiveDataLake:
             "cf": _cat_field("cross_feats", "rep_cf"),
             "y": np.concatenate([np.tile(t_new["y"], repeat_k), rep_src["rep_y"][r_idx]], axis=0).astype(np.float32),
         }
-        mix_w = np.concatenate([np.tile(t_new["weight"], repeat_k), np.ones((n_rep_use,), dtype=np.float32)], axis=0)
+        # Class-balance T_new minority class (up to 3x) so self-learning learns positives & hard negatives equally well
+        y_new_arr = t_new["y"]
+        n_pos_new = max(1, int((y_new_arr > 0.5).sum()))
+        n_neg_new = max(1, int((y_new_arr <= 0.5).sum()))
+        pos_boost = min(3.0, max(1.0, n_neg_new / float(n_pos_new)))
+        neg_boost = min(3.0, max(1.0, n_pos_new / float(n_neg_new)))
+        bal_w_new = np.where(y_new_arr > 0.5, t_new["weight"] * pos_boost, t_new["weight"] * neg_boost).astype(np.float32)
+
+        mix_w = np.concatenate([np.tile(bal_w_new, repeat_k), np.ones((n_rep_use,), dtype=np.float32)], axis=0)
         mix_t = _scale_dict(mix_np)
         w_t = torch.from_numpy(mix_w).to(device)
 
@@ -842,15 +852,203 @@ class LiveDataLake:
             n_items = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
             n_human = conn.execute("SELECT COUNT(*) FROM labeled_pairs WHERE source = 'human_feedback'").fetchone()[0]
             n_pseudo = conn.execute("SELECT COUNT(*) FROM labeled_pairs WHERE source = 'teacher_pseudo'").fetchone()[0]
+            n_pos = conn.execute("SELECT COUNT(*) FROM labeled_pairs WHERE label = 1").fetchone()[0]
+            n_neg = conn.execute("SELECT COUNT(*) FROM labeled_pairs WHERE label = 0").fetchone()[0]
             n_pending = conn.execute("SELECT COUNT(*) FROM uncertain_queue WHERE status = 'pending'").fetchone()[0]
             n_versions = conn.execute("SELECT COUNT(*) FROM model_versions WHERE promoted = 1").fetchone()[0]
+            n_total_runs = conn.execute("SELECT COUNT(*) FROM model_versions").fetchone()[0]
             latest = conn.execute("SELECT version_id, notes, created_at FROM model_versions WHERE promoted = 1 ORDER BY created_at DESC LIMIT 1").fetchone()
         return {
             "lake_items": int(n_items),
             "human_feedback_pairs": int(n_human),
             "teacher_pseudo_pairs": int(n_pseudo),
+            "positive_pairs": int(n_pos),
+            "negative_pairs": int(n_neg),
             "total_new_pairs": int(n_human + n_pseudo),
             "pending_uncertain_queue": int(n_pending),
             "promoted_versions": int(n_versions),
+            "total_update_runs": int(n_total_runs),
             "latest_version": dict(latest) if latest else None,
         }
+
+    # ------------------------------------------------------------------
+    # 5. Timestamped Training Dataset Listing & Export (CSV / Full ZIP)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _fmt_vn_timestamp(iso_str: str) -> str:
+        s = (iso_str or "").strip()
+        if not s:
+            return ""
+        try:
+            dt = datetime.fromisoformat(s)
+            return dt.strftime("%d/%m/%Y %H:%M:%S")
+        except Exception:
+            return s
+
+    def list_labeled_pairs(self, limit: int = 200) -> List[Dict[str, Any]]:
+        """List accumulated training pairs (newest first) with exact timestamps for UI & export."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT pair_id, title_a, title_b, ocr_a, ocr_b, label, source,
+                       confidence, weight, domain, note, created_at
+                FROM labeled_pairs
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["created_at_vn"] = self._fmt_vn_timestamp(d.get("created_at", ""))
+            out.append(d)
+        return out
+
+    def export_pairs_csv_bytes(self) -> bytes:
+        """Export all accumulated training pairs with exact timestamps (Excel UTF-8 BOM CSV)."""
+        rows = self.list_labeled_pairs(limit=100000)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "STT",
+            "Ngay_gio_them",
+            "Thoi_gian_ISO",
+            "Ma_cap",
+            "San_pham_A",
+            "San_pham_B",
+            "Nhan_y",
+            "Ket_luan",
+            "Nguon_du_lieu",
+            "Do_tin_cay",
+            "Trong_so_hoc",
+            "Mien_du_lieu",
+            "Ghi_chu",
+            "OCR_A",
+            "OCR_B",
+        ])
+        for idx, r in enumerate(rows, start=1):
+            src_lbl = "Người dùng dạy (Active Learning)" if r["source"] == "human_feedback" else "Tự học (Teacher Auto-Harvest)"
+            writer.writerow([
+                idx,
+                r["created_at_vn"],
+                r["created_at"],
+                r["pair_id"],
+                r["title_a"],
+                r["title_b"],
+                int(r["label"]),
+                "Cùng sản phẩm" if int(r["label"]) == 1 else "Khác sản phẩm",
+                src_lbl,
+                f"{float(r['confidence'] or 0.0):.4f}",
+                f"{float(r['weight'] or 1.0):.2f}",
+                r["domain"] or "",
+                r["note"] or "",
+                r["ocr_a"] or "",
+                r["ocr_b"] or "",
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def export_items_csv_bytes(self) -> bytes:
+        """Export all real marketplace items stored in Live Data Lake with exact timestamps."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT item_id, title, ocr_text, price, source, page_url, category,
+                       variants_json, ood_score, created_at
+                FROM items
+                ORDER BY created_at DESC, rowid DESC
+                """
+            ).fetchall()
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "STT",
+            "Ngay_gio_them",
+            "Thoi_gian_ISO",
+            "Ma_SP",
+            "San_TMDT",
+            "Ten_san_pham",
+            "Gia",
+            "Diem_OOD",
+            "Nhom_nguon",
+            "Phan_loai_phat_hien",
+            "OCR_bao_bi",
+            "Link_shop",
+        ])
+        for idx, r in enumerate(rows, start=1):
+            try:
+                vars_txt = "; ".join(json.loads(r["variants_json"] or "[]"))
+            except Exception:
+                vars_txt = ""
+            writer.writerow([
+                idx,
+                self._fmt_vn_timestamp(r["created_at"] or ""),
+                r["created_at"] or "",
+                r["item_id"],
+                r["source"] or "",
+                r["title"] or "",
+                r["price"] or "",
+                f"{float(r['ood_score'] or 0.0):.4f}",
+                r["category"] or "",
+                vars_txt,
+                r["ocr_text"] or "",
+                r["page_url"] or "",
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def export_versions_csv_bytes(self) -> bytes:
+        """Export chronological self-learning model evolution log with timestamps."""
+        vers = self.list_versions(limit=500)
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "STT",
+            "Ngay_gio_cap_nhat",
+            "Thoi_gian_ISO",
+            "Phien_ban_mo_hinh",
+            "Cap_nguoi_dung",
+            "Cap_tu_hoc_Teacher",
+            "Cap_Replay_T0",
+            "T0_AUC_truoc",
+            "T0_AUC_sau",
+            "T_new_F1_truoc",
+            "T_new_F1_sau",
+            "Nhiet_do_T",
+            "Trang_thai",
+            "Ghi_chu",
+        ])
+        for idx, v in enumerate(vers, start=1):
+            writer.writerow([
+                idx,
+                self._fmt_vn_timestamp(v.get("created_at", "")),
+                v.get("created_at", ""),
+                v["version_id"],
+                v["n_human_pairs"],
+                v["n_pseudo_pairs"],
+                v["n_replay_pairs"],
+                f"{float(v['t0_auc_before']):.4f}",
+                f"{float(v['t0_auc_after']):.4f}",
+                f"{float(v['tnew_f1_before']):.4f}",
+                f"{float(v['tnew_f1_after']):.4f}",
+                f"{float(v['temperature']):.4f}",
+                "Đã phê duyệt (Nâng cấp)" if v["promoted"] else "Từ chối (Regression Gate)",
+                v.get("notes", ""),
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")
+
+    def export_full_bundle_zip_bytes(self, model_version: str = "M8_NAM_PM_v2") -> bytes:
+        """Package pairs CSV, Live Lake items CSV, model version evolution CSV, and JSON summary into 1 ZIP."""
+        buf = io.BytesIO()
+        ts_now = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        summary = {
+            "exported_at": ts_now,
+            "exported_at_iso": datetime.now().isoformat(timespec="seconds"),
+            "active_model_version": model_version,
+            "stats": self.get_stats(),
+        }
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("01_tap_huan_luyen_cap_co_ngay_gio.csv", self.export_pairs_csv_bytes())
+            zf.writestr("02_kho_san_pham_live_lake_co_ngay_gio.csv", self.export_items_csv_bytes())
+            zf.writestr("03_lich_su_vong_lap_tu_hoc.csv", self.export_versions_csv_bytes())
+            zf.writestr("04_tom_tat_tien_hoa_mo_hinh.json", json.dumps(summary, ensure_ascii=False, indent=2).encode("utf-8"))
+        return buf.getvalue()

@@ -11,9 +11,11 @@ Integrates all 5 specialized upgrades:
 from __future__ import annotations
 
 import base64
+import copy
 import io
 import json
 import random
+import threading
 import time
 import urllib.request
 import uuid
@@ -300,6 +302,70 @@ class WorkbenchEngine:
         self.last_scan: Optional[Dict[str, Any]] = None
         self.last_cluster_export: List[Dict[str, Any]] = []
         self.pair_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._train_lock = threading.Lock()
+        self.auto_train_enabled: bool = True
+        self.auto_train_delta_pairs: int = 8
+        self._last_auto_train_pairs: int = int(self.lake.get_stats().get("total_new_pairs", 0))
+
+    def maybe_trigger_auto_retrain(self, min_delta_pairs: Optional[int] = None) -> bool:
+        """Non-blocking background Continual Learning trigger with deepcopy isolation + Regression Gate."""
+        if not self.auto_train_enabled or not self.use_v2 or not REPLAY_BUFFER_PATH.exists():
+            return False
+        delta_req = int(min_delta_pairs if min_delta_pairs is not None else self.auto_train_delta_pairs)
+        stats = self.lake.get_stats()
+        total_pairs = int(stats.get("total_new_pairs", 0))
+        if total_pairs - self._last_auto_train_pairs < delta_req:
+            return False
+        n_pos = int(stats.get("positive_pairs", 0))
+        n_neg = int(stats.get("negative_pairs", 0))
+        if n_pos < 2 or n_neg < 2:
+            return False
+        if not self._train_lock.acquire(blocking=False):
+            return False
+
+        self._last_auto_train_pairs = total_pairs
+
+        def _worker():
+            try:
+                shadow_model = copy.deepcopy(self.nampm_model).to(self.device)
+                res = self.lake.run_incremental_update(
+                    model=shadow_model,
+                    scalers=self.scalers,
+                    replay_buffer_path=REPLAY_BUFFER_PATH,
+                    device=self.device,
+                    epochs=12,
+                    lr=5e-4,
+                    min_new_pairs=4,
+                )
+                if res.get("updated"):
+                    self.nampm_model.load_state_dict(shadow_model.state_dict())
+                    self.nampm_model.eval()
+                    self.model_version = res["version_id"]
+                    self.temperature = float(self.nampm_model.temperature.item())
+                    torch.save(
+                        {
+                            "arch": "NAMPMv2",
+                            "version_id": self.model_version,
+                            "state_dict": {k: v.detach().cpu() for k, v in self.nampm_model.state_dict().items()},
+                            "threshold": float(self.nampm_th),
+                            "temperature": self.temperature,
+                            "scalers": self.scalers,
+                        },
+                        V2_LIVE_CKPT,
+                    )
+                    print(
+                        f"[AutoLearn] Promoted {self.model_version} "
+                        f"(T0 AUC {res['t0_before']['auc']}->{res['t0_after']['auc']}, "
+                        f"Tnew F1 {res['tnew_before']['f1']}->{res['tnew_after']['f1']})",
+                        flush=True,
+                    )
+            except Exception as exc:
+                print(f"[AutoLearn] Background update skipped: {exc}", flush=True)
+            finally:
+                self._train_lock.release()
+
+        threading.Thread(target=_worker, daemon=True, name="nampm-auto-learn").start()
+        return True
 
     def _center_txt(self, vecs: np.ndarray) -> np.ndarray:
         if self.use_v2 or self.mu_txt is None:
@@ -1259,6 +1325,7 @@ class WorkbenchEngine:
         target: Dict[str, Any],
         raw_items: List[Dict[str, Any]],
         also_save_to_catalog: bool = True,
+        save_to_lake: bool = True,
     ) -> Dict[str, Any]:
         """Directly score ALL visible product cards on a live marketplace search page against `target`."""
         t0 = time.perf_counter()
@@ -1337,6 +1404,9 @@ class WorkbenchEngine:
         target_ood = compute_ood_score(e_i1, e_t1, self.proto_img, self.proto_txt)
 
         scored = []
+        lake_items_added = 0
+        lake_pairs_added = 0
+        auto_neg_budget = 10
         for idx, (it, im) in enumerate(loaded):
             title = txts[idx]
             aud = verify_sku_consistency(
@@ -1387,6 +1457,56 @@ class WorkbenchEngine:
                     pred_prob=p_cal, uncertainty=float(unc_arr[idx]), ood_score=target_ood, domain="live_scan",
                 )
             p_raw = (it.get("price") or "").strip()
+
+            # Zero-cost Live Data Lake auto-ingestion + Teacher pair harvesting (reuses GPU embeddings!)
+            if save_to_lake:
+                item_ood = compute_ood_score(e_i2_np[idx], e_t2_np[idx], self.proto_img, self.proto_txt)
+                ing = self.lake.ingest_item(
+                    item_id=f"live_{uuid.uuid4().hex[:8]}",
+                    title=title,
+                    e_img=e_i2_np[idx],
+                    e_txt=e_t2_np[idx],
+                    q_img=q_i2_np[idx],
+                    q_txt=q_t2_np[idx],
+                    price=p_raw,
+                    source=(it.get("source") or "Shopee").strip(),
+                    page_url=(it.get("page_url") or "").strip(),
+                    category="live_ingested",
+                    variants=it.get("variants") or [],
+                    image_url=(it.get("image_url") or "").strip(),
+                    ood_score=item_ood,
+                )
+                if ing.get("inserted"):
+                    lake_items_added += 1
+
+                if is_exact and p_cal >= 0.72 and ce_p >= 0.60 and not aud["has_conflict"]:
+                    self.lake.submit_feedback(
+                        title_a=target_title,
+                        title_b=title,
+                        label=1,
+                        feat_blob=blob,
+                        domain="live_scan",
+                        note=f"Auto-harvested positive from live Shopee/Lazada scan (p={p_cal:.2f}, ce={ce_p:.2f})",
+                        source="teacher_pseudo",
+                        confidence=p_cal,
+                        weight=1.0,
+                    )
+                    lake_pairs_added += 1
+                elif auto_neg_budget > 0 and (aud["has_conflict"] or (p_cal <= 0.12 and ce_p <= 0.25)):
+                    reason = aud["conflicts"][0]["title"] if aud["has_conflict"] else f"low_sim={p_cal:.2f}"
+                    self.lake.submit_feedback(
+                        title_a=target_title,
+                        title_b=title,
+                        label=0,
+                        feat_blob=blob,
+                        domain="live_scan",
+                        note=f"Auto-harvested hard negative from live scan ({reason})",
+                        source="teacher_pseudo",
+                        confidence=1.0 - p_cal,
+                        weight=1.1 if aud["has_conflict"] else 0.9,
+                    )
+                    lake_pairs_added += 1
+                    auto_neg_budget -= 1
             scored.append(
                 {
                     "id": f"live_{idx}",
@@ -1436,6 +1556,9 @@ class WorkbenchEngine:
             batch_out = self.add_clips_batch(raw_items[:30], auto_harvest=True)
             harvest_res = batch_out.get("harvest_detail")
 
+        auto_retrain_started = self.maybe_trigger_auto_retrain() if save_to_lake else False
+        lake_stats_now = self.lake.get_stats()
+
         result = {
             "target": {
                 "id": target["id"],
@@ -1455,6 +1578,15 @@ class WorkbenchEngine:
             "naive_threshold": round(self.naive_th, 3),
             "elapsed_ms": elapsed_ms,
             "harvest_detail": harvest_res,
+            "lake_ingested": {
+                "enabled": bool(save_to_lake),
+                "items_added": lake_items_added,
+                "pairs_added": lake_pairs_added,
+                "lake_total": lake_stats_now.get("lake_items", 0),
+                "pairs_total": lake_stats_now.get("total_new_pairs", 0),
+                "auto_retrain_triggered": auto_retrain_started,
+                "model_version": self.model_version,
+            },
             "results": scored,
         }
         self.last_scan = result
@@ -1757,6 +1889,7 @@ class ScanPagePayload(BaseModel):
     target_id: Optional[str] = None
     items: List[Dict[str, Any]]
     save_to_catalog: bool = True
+    save_to_lake: bool = True
 
 
 @app.get("/api/target")
@@ -1776,7 +1909,12 @@ def api_scan_live_page(payload: ScanPagePayload):
             eng.active_target = found
     if target is None:
         raise HTTPException(status_code=400, detail="Chưa có sản phẩm mẫu đang tìm. Hãy mở 1 trang sản phẩm và bấm Tìm tương tự trước.")
-    res = eng.scan_live_page(target, payload.items, also_save_to_catalog=payload.save_to_catalog)
+    res = eng.scan_live_page(
+        target,
+        payload.items,
+        also_save_to_catalog=payload.save_to_catalog,
+        save_to_lake=payload.save_to_lake,
+    )
     res["workbench_url"] = "http://127.0.0.1:8000/?mode=live_scan"
     return res
 
@@ -1804,6 +1942,7 @@ def api_cluster_benchmark(
 class ClusterTextPayload(BaseModel):
     items: List[Dict[str, Any]]
     threshold: Optional[float] = None
+    save_to_lake: bool = True
 
 
 @app.post("/api/cluster/clips")
@@ -1886,6 +2025,19 @@ def api_cluster_text(payload: ClusterTextPayload):
         raise HTTPException(status_code=400, detail="Cần nhập ít nhất 2 dòng sản phẩm để gom cụm.")
     res = run_multimodal_clustering(eng, records, threshold_override=payload.threshold)
     eng.last_cluster_export = res.pop("rows_for_export", [])
+    if payload.save_to_lake:
+        batch_out = eng.add_clips_batch(deduped[:35], auto_harvest=True, save_to_inbox=False)
+        auto_started = eng.maybe_trigger_auto_retrain()
+        st = eng.lake.get_stats()
+        res["lake_ingested"] = {
+            "enabled": True,
+            "items_added": int(batch_out.get("added", 0)),
+            "pairs_added": int(batch_out.get("harvested", 0)),
+            "lake_total": st.get("lake_items", 0),
+            "pairs_total": st.get("total_new_pairs", 0),
+            "auto_retrain_triggered": auto_started,
+            "model_version": eng.model_version,
+        }
     return res
 
 
@@ -1943,6 +2095,19 @@ def api_cluster_live_items(payload: ClusterTextPayload):
 
     res = run_multimodal_clustering(eng, records, threshold_override=payload.threshold)
     eng.last_cluster_export = res.pop("rows_for_export", [])
+    if payload.save_to_lake:
+        batch_out = eng.add_clips_batch(deduped[:35], auto_harvest=True, save_to_inbox=False)
+        auto_started = eng.maybe_trigger_auto_retrain()
+        st = eng.lake.get_stats()
+        res["lake_ingested"] = {
+            "enabled": True,
+            "items_added": int(batch_out.get("added", 0)),
+            "pairs_added": int(batch_out.get("harvested", 0)),
+            "lake_total": st.get("lake_items", 0),
+            "pairs_total": st.get("total_new_pairs", 0),
+            "auto_retrain_triggered": auto_started,
+            "model_version": eng.model_version,
+        }
     return res
 
 
@@ -2018,11 +2183,13 @@ class BatchClipPayload(BaseModel):
 @app.post("/api/clips/batch")
 def api_ingest_clips_batch(payload: BatchClipPayload):
     eng = get_engine()
-    return eng.add_clips_batch(
+    out = eng.add_clips_batch(
         payload.items,
         auto_harvest=True,
         save_to_inbox=not payload.passive_lake_only,
     )
+    out["auto_retrain_triggered"] = eng.maybe_trigger_auto_retrain()
+    return out
 
 
 @app.get("/api/clips")
@@ -2072,7 +2239,8 @@ def api_submit_feedback(payload: FeedbackPayload):
                 queue_id=payload.queue_id,
                 note=payload.note or "Xác nhận từ hàng đợi Active Learning",
             )
-            return {**res, "lake_stats": eng.lake.get_stats()}
+            auto_started = eng.maybe_trigger_auto_retrain()
+            return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
 
@@ -2088,7 +2256,8 @@ def api_submit_feedback(payload: FeedbackPayload):
             domain=cached["domain"],
             note=payload.note or "Phản hồi trực tiếp từ Workbench",
         )
-        return {**res, "lake_stats": eng.lake.get_stats()}
+        auto_started = eng.maybe_trigger_auto_retrain()
+        return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
 
     ta = (payload.title_a or "").strip()
     tb = (payload.title_b or "").strip()
@@ -2103,21 +2272,139 @@ def api_submit_feedback(payload: FeedbackPayload):
         domain=payload.domain or "manual",
         note=payload.note or "Phản hồi thủ công",
     )
-    return {**res, "lake_stats": eng.lake.get_stats()}
+    auto_started = eng.maybe_trigger_auto_retrain()
+    return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
 
 
 @app.get("/api/learning/status")
 def api_learning_status():
     eng = get_engine()
+    st = eng.lake.get_stats()
+    delta_done = max(0, int(st.get("total_new_pairs", 0)) - eng._last_auto_train_pairs)
     return {
         "use_v2": eng.use_v2,
         "model_version": eng.model_version,
         "temperature": round(eng.temperature, 4),
         "threshold": round(eng.nampm_th, 3),
         "replay_buffer_ready": REPLAY_BUFFER_PATH.exists(),
-        "stats": eng.lake.get_stats(),
-        "versions": eng.lake.list_versions(limit=10),
+        "auto_train_enabled": eng.auto_train_enabled,
+        "auto_train_delta_pairs": eng.auto_train_delta_pairs,
+        "auto_train_in_progress": eng._train_lock.locked(),
+        "pairs_since_last_auto_train": delta_done,
+        "stats": st,
+        "versions": eng.lake.list_versions(limit=15),
     }
+
+
+@app.get("/api/learning/pairs")
+def api_learning_pairs(limit: int = 80):
+    eng = get_engine()
+    return {
+        "pairs": eng.lake.list_labeled_pairs(limit=max(1, min(500, limit))),
+        "stats": eng.lake.get_stats(),
+    }
+
+
+class AutoTrainConfigPayload(BaseModel):
+    enabled: bool = True
+    delta_pairs: int = 8
+
+
+@app.post("/api/learning/auto-config")
+def api_learning_auto_config(payload: AutoTrainConfigPayload):
+    eng = get_engine()
+    eng.auto_train_enabled = bool(payload.enabled)
+    eng.auto_train_delta_pairs = max(4, min(60, int(payload.delta_pairs)))
+    triggered = eng.maybe_trigger_auto_retrain() if eng.auto_train_enabled else False
+    return {
+        "auto_train_enabled": eng.auto_train_enabled,
+        "auto_train_delta_pairs": eng.auto_train_delta_pairs,
+        "auto_retrain_triggered": triggered,
+    }
+
+
+@app.post("/api/learning/auto-cycle")
+def api_learning_auto_cycle():
+    """Run one complete self-learning iteration: auto-harvest pairs from Live Lake -> train + Replay + Regression Gate."""
+    eng = get_engine()
+    if not eng.use_v2:
+        raise HTTPException(status_code=400, detail="Cần mô hình NAM-PM v2 để chạy tự học.")
+    if not REPLAY_BUFFER_PATH.exists():
+        raise HTTPException(status_code=400, detail="Chưa có bộ đệm hồi tưởng T0 (checkpoints/t0_replay_buffer.npz).")
+
+    items = eng.lake.list_items(limit=400)
+    harvest = eng.lake.harvest_weak_pairs(items, eng.reranker, domain="auto_cycle", max_pairs=80)
+    with eng._train_lock:
+        shadow_model = copy.deepcopy(eng.nampm_model).to(eng.device)
+        upd = eng.lake.run_incremental_update(
+            model=shadow_model,
+            scalers=eng.scalers,
+            replay_buffer_path=REPLAY_BUFFER_PATH,
+            device=eng.device,
+            epochs=12,
+            lr=5e-4,
+            min_new_pairs=4,
+        )
+        if upd.get("updated"):
+            eng.nampm_model.load_state_dict(shadow_model.state_dict())
+            eng.nampm_model.eval()
+            eng.model_version = upd["version_id"]
+            eng.temperature = float(eng.nampm_model.temperature.item())
+            torch.save(
+                {
+                    "arch": "NAMPMv2",
+                    "version_id": eng.model_version,
+                    "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
+                    "threshold": float(eng.nampm_th),
+                    "temperature": eng.temperature,
+                    "scalers": eng.scalers,
+                },
+                V2_LIVE_CKPT,
+            )
+        st = eng.lake.get_stats()
+        eng._last_auto_train_pairs = int(st.get("total_new_pairs", 0))
+    return {
+        "harvest": harvest,
+        **upd,
+        "stats": st,
+        "model_version": eng.model_version,
+    }
+
+
+@app.get("/api/learning/export-pairs")
+def api_learning_export_pairs():
+    eng = get_engine()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    data = eng.lake.export_pairs_csv_bytes()
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="tap_huan_luyen_cap_NAM_PM_{ts}.csv"'},
+    )
+
+
+@app.get("/api/learning/export-items")
+def api_learning_export_items():
+    eng = get_engine()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    data = eng.lake.export_items_csv_bytes()
+    return Response(
+        content=data,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="kho_san_pham_live_lake_{ts}.csv"'},
+    )
+
+
+@app.get("/api/learning/export-bundle")
+def api_learning_export_bundle():
+    eng = get_engine()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    data = eng.lake.export_full_bundle_zip_bytes(model_version=eng.model_version)
+    return Response(
+        content=data,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="goi_tap_huan_luyen_tu_hoc_NAM_PM_{ts}.zip"'},
+    )
 
 
 @app.get("/api/learning/queue")

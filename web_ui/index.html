@@ -832,22 +832,44 @@
         <section class="view-panel" id="view-learning" aria-label="Học liên tục và Active Learning">
           <div class="panel">
             <div class="cluster-toolbar">
-              <div>
-                <h2 class="panel-title">Kho dữ liệu sống (Live Data Lake) & Học thích nghi liên tục</h2>
-                <p class="panel-meta">Tích lũy sản phẩm mới ngoài T0, tự động gán nhãn yếu bằng Cross-Encoder + OCR, duyệt các ca bất định và cập nhật NAM-PM v2 có chống quên (Experience Replay + EWC)</p>
+              <div style="flex:1; min-width:300px;">
+                <h2 class="panel-title">Kho dữ liệu sống (Live Data Lake) & Vòng lặp tự học liên tục</h2>
+                <p class="panel-meta">Ưu tiên tự học từ dữ liệu thật bạn lướt trên Shopee/Lazada: tự thu thập cặp mới, cân bằng lớp, huấn luyện tăng dần có chống quên (Experience Replay + L2 Anchor) và lưu vết ngày giờ đầy đủ.</p>
               </div>
               <div class="topbar-actions">
-                <button type="button" class="btn btn-secondary btn-sm" id="btn-learning-harvest">Tự thu thập cặp từ dữ liệu mới</button>
-                <button type="button" class="btn btn-primary btn-sm" id="btn-learning-update">Cập nhật mô hình (Continual Update)</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btn-learning-auto-cycle">Chạy 1 vòng tự học ngay</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-learning-harvest">Tự thu thập cặp</button>
+                <button type="button" class="btn btn-ghost btn-sm" id="btn-learning-update">Chỉ huấn luyện</button>
               </div>
             </div>
 
-            <div class="cluster-kpi-grid mt-4">
+            <!-- Auto-Self-Learn Priority Strip + Timestamped Dataset Export Bar -->
+            <div class="learning-bar mt-4">
+              <label class="auto-train-toggle">
+                <input type="checkbox" id="chk-auto-train" checked>
+                <span>Ưu tiên tự động huấn luyện ngầm mỗi khi thêm đủ <strong class="mono" id="lrn-delta-target">8</strong> cặp mới (qua cổng chống quên Regression Gate)</span>
+              </label>
+              <span class="tag tag-ok mono" id="lrn-auto-status">Tự học: Đang bật</span>
+            </div>
+
+            <div class="learning-export-bar mt-3">
+              <div>
+                <div class="clips-picker-title">Xuất tập huấn luyện tự học (ghi rõ ngày giờ thêm dữ liệu)</div>
+                <div class="panel-meta">Mở thẳng bằng Excel (UTF-8 chuẩn tiếng Việt), dùng nộp kèm báo cáo và kiểm chứng tiến hóa mô hình qua từng vòng tự học.</div>
+              </div>
+              <div class="topbar-actions">
+                <a href="/api/learning/export-bundle" class="btn btn-secondary btn-sm" id="btn-export-lrn-bundle">Xuất trọn bộ gói tự học (.zip)</a>
+                <a href="/api/learning/export-pairs" class="btn btn-ghost btn-sm" id="btn-export-lrn-pairs">Tập cặp huấn luyện (.csv)</a>
+                <a href="/api/learning/export-items" class="btn btn-ghost btn-sm" id="btn-export-lrn-items">Kho sản phẩm đã nạp (.csv)</a>
+              </div>
+            </div>
+
+            <div class="learning-kpi-grid mt-4">
               <div class="metric-tile"><span class="metric-k">Sản phẩm Live Lake</span><span class="metric-v" id="lrn-kpi-items">0</span></div>
-              <div class="metric-tile"><span class="metric-k">Phản hồi người dùng</span><span class="metric-v" id="lrn-kpi-human">0</span></div>
-              <div class="metric-tile"><span class="metric-k">Cặp tự thu thập (Teacher)</span><span class="metric-v" id="lrn-kpi-pseudo">0</span></div>
-              <div class="metric-tile"><span class="metric-k">Hàng đợi bất định (OOD)</span><span class="metric-v" id="lrn-kpi-queue">0</span></div>
-              <div class="metric-tile"><span class="metric-k">Phiên bản đang chạy</span><span class="metric-v mono" id="lrn-kpi-ver" style="font-size:13px">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Tổng cặp huấn luyện</span><span class="metric-v" id="lrn-kpi-total-pairs">0</span></div>
+              <div class="metric-tile"><span class="metric-k">Tự học / Người dạy</span><span class="metric-v" id="lrn-kpi-src-split">0 / 0</span></div>
+              <div class="metric-tile"><span class="metric-k">Hàng đợi cần duyệt</span><span class="metric-v" id="lrn-kpi-queue">0</span></div>
+              <div class="metric-tile"><span class="metric-k">Phiên bản đang chạy</span><span class="metric-v mono" id="lrn-kpi-ver" style="font-size:12.5px">--</span></div>
             </div>
 
             <div class="audit-box hidden mt-4" id="lrn-update-report"></div>
@@ -856,27 +878,37 @@
           <div class="panel mt-4">
             <div class="panel-header">
               <div>
-                <h3 class="panel-title">Hàng đợi Active Learning (Ca bất định / Ngoài tập T0)</h3>
-                <p class="panel-meta">Hệ thống tự lọc các cặp có độ bất định cao hoặc sản phẩm ngoài miền T0 để bạn xác nhận nhanh chỉ với 1 chạm</p>
+                <h3 class="panel-title">Lịch sử các vòng lặp tự học & Kiểm định chống quên (Regression Gate)</h3>
+                <p class="panel-meta">Theo dõi mô hình ngày càng thông minh qua từng vòng lặp kèm ngày giờ chính xác, AUC tập gốc T0 và F1 dữ liệu mới</p>
               </div>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-learning-refresh">Làm mới</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-learning-rollback-base">Khôi phục bản gốc v2</button>
             </div>
-            <div id="lrn-queue-list"></div>
-            <div class="empty-box hidden" id="lrn-queue-empty">
-              <p class="empty-title">Hàng đợi Active Learning đang trống</p>
-              <p class="empty-desc">Khi bạn tìm kiếm hoặc so sánh các sản phẩm mới nằm ngoài T0 có độ bất định cao, chúng sẽ tự động xuất hiện ở đây để bạn duyệt.</p>
-            </div>
+            <div id="lrn-versions-box"></div>
           </div>
 
           <div class="panel mt-4">
             <div class="panel-header">
               <div>
-                <h3 class="panel-title">Lịch sử phiên bản mô hình & Kiểm định chống quên (Regression Gate)</h3>
-                <p class="panel-meta">Mỗi lần cập nhật đều đối chứng AUC trên T0 Holdout và F1 trên dữ liệu mới trước khi phê duyệt</p>
+                <h3 class="panel-title">Nhật ký tập dữ liệu huấn luyện đã tích lũy (ghi rõ ngày giờ thêm)</h3>
+                <p class="panel-meta">Các cặp sản phẩm mới nhất được tự thu thập khi lướt Shopee/Lazada hoặc do bạn xác nhận — bấm nút xuất phía trên để tải toàn bộ ra Excel</p>
               </div>
-              <button type="button" class="btn btn-ghost btn-sm" id="btn-learning-rollback-base">Khôi phục bản gốc v2</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-learning-refresh">Làm mới</button>
             </div>
-            <div id="lrn-versions-box"></div>
+            <div id="lrn-pairs-box"></div>
+          </div>
+
+          <div class="panel mt-4">
+            <div class="panel-header">
+              <div>
+                <h3 class="panel-title">Hàng đợi Active Learning (Ca bất định / Ngoài tập T0)</h3>
+                <p class="panel-meta">Các cặp AI còn phân vân — bạn xác nhận thêm 1 chạm để bổ sung mẫu chuẩn cho vòng tự học tiếp theo</p>
+              </div>
+            </div>
+            <div id="lrn-queue-list"></div>
+            <div class="empty-box hidden" id="lrn-queue-empty">
+              <p class="empty-title">Hàng đợi Active Learning đang trống</p>
+              <p class="empty-desc">Khi bạn lướt hoặc so sánh các sản phẩm mới nằm ngoài T0 có độ bất định cao, chúng sẽ tự động xuất hiện ở đây để bạn duyệt.</p>
+            </div>
           </div>
         </section>
       </main>
