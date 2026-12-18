@@ -21,8 +21,13 @@
 
   async function refreshServerUrl() {
     try {
-      const { serverUrl = DEFAULT_SERVER_URL } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER_URL });
-      activeServerUrl = normalizeServerUrl(serverUrl);
+      const resp = await chrome.runtime.sendMessage({ type: 'GET_SERVER_URL' });
+      if (resp?.ok && resp.serverUrl) {
+        activeServerUrl = normalizeServerUrl(resp.serverUrl);
+      } else {
+        const { serverUrl = DEFAULT_SERVER_URL } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER_URL });
+        activeServerUrl = normalizeServerUrl(serverUrl);
+      }
     } catch {
       activeServerUrl = DEFAULT_SERVER_URL;
     }

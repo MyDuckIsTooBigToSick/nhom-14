@@ -56,6 +56,7 @@ from src.config import (
     EMBED_DIM,
     ROOT_DIR,
 )
+from src.cloud_sync import CloudStateSync
 from src.continual_learning import (
     LiveDataLake,
     compute_ood_score,
@@ -205,6 +206,15 @@ class WorkbenchEngine:
         # Part 2: Multilingual Cross-Encoder + Packaging OCR
         self.reranker = MultilingualCrossReranker(device=self.device)
         self.ocr = PackagingOCR()
+
+        # Cloud 24/7 State Persistence (auto-restores lake.db & promoted model before loading)
+        self.cloud_sync = CloudStateSync(
+            lake_db_path=DATA_DIR / "live_lake" / "lake.db",
+            live_ckpt_path=V2_LIVE_CKPT,
+            versions_dir=CHECKPOINT_DIR / "versions",
+            clips_json_path=CLIPS_JSON,
+        )
+        self.cloud_sync.restore_on_startup()
 
         # Part 5: Unlimited SQLite Live Data Lake & Continual Learning Manager
         self.lake = LiveDataLake()
@@ -362,6 +372,7 @@ class WorkbenchEngine:
                         f"Tnew F1 {res['tnew_before']['f1']}->{res['tnew_after']['f1']})",
                         flush=True,
                     )
+                    self.cloud_sync.schedule_sync(reason=f"promote_{self.model_version}", immediate=True)
             except Exception as exc:
                 print(f"[AutoLearn] Background update skipped: {exc}", flush=True)
             finally:
@@ -1560,6 +1571,8 @@ class WorkbenchEngine:
             harvest_res = batch_out.get("harvest_detail")
 
         auto_retrain_started = self.maybe_trigger_auto_retrain() if save_to_lake else False
+        if save_to_lake and (lake_items_added > 0 or lake_pairs_added > 0):
+            self.cloud_sync.schedule_sync(reason="scan_live_page")
         lake_stats_now = self.lake.get_stats()
 
         result = {
@@ -1672,6 +1685,7 @@ def api_health():
         "catalog_size": len(eng.catalog_items),
         "clips_count": len(eng.clips),
         "lake_stats": lake_stats,
+        "cloud_sync": eng.cloud_sync.get_status(),
         "nampm_threshold": round(eng.nampm_th, 3),
         "naive_threshold": round(eng.naive_th, 3),
         "active_pair": eng.active_pair,
@@ -2040,6 +2054,8 @@ def api_cluster_text(payload: ClusterTextPayload):
     if payload.save_to_lake:
         batch_out = eng.add_clips_batch(deduped[:35], auto_harvest=True, save_to_inbox=False)
         auto_started = eng.maybe_trigger_auto_retrain()
+        if batch_out.get("added", 0) > 0 or batch_out.get("harvested", 0) > 0:
+            eng.cloud_sync.schedule_sync(reason="cluster_live_items")
         st = eng.lake.get_stats()
         res["lake_ingested"] = {
             "enabled": True,
@@ -2110,6 +2126,8 @@ def api_cluster_live_items(payload: ClusterTextPayload):
     if payload.save_to_lake:
         batch_out = eng.add_clips_batch(deduped[:35], auto_harvest=True, save_to_inbox=False)
         auto_started = eng.maybe_trigger_auto_retrain()
+        if batch_out.get("added", 0) > 0 or batch_out.get("harvested", 0) > 0:
+            eng.cloud_sync.schedule_sync(reason="cluster_live_items")
         st = eng.lake.get_stats()
         res["lake_ingested"] = {
             "enabled": True,
@@ -2201,6 +2219,8 @@ def api_ingest_clips_batch(payload: BatchClipPayload):
         save_to_inbox=not payload.passive_lake_only,
     )
     out["auto_retrain_triggered"] = eng.maybe_trigger_auto_retrain()
+    if out.get("added", 0) > 0 or out.get("harvest", {}).get("pairs_added", 0) > 0:
+        eng.cloud_sync.schedule_sync(reason="batch_ingest")
     return out
 
 
@@ -2285,6 +2305,7 @@ def api_submit_feedback(payload: FeedbackPayload):
         note=payload.note or "Phản hồi thủ công",
     )
     auto_started = eng.maybe_trigger_auto_retrain()
+    eng.cloud_sync.schedule_sync(reason="feedback")
     return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
 
 
@@ -2303,6 +2324,7 @@ def api_learning_status():
         "auto_train_delta_pairs": eng.auto_train_delta_pairs,
         "auto_train_in_progress": eng._train_lock.locked(),
         "pairs_since_last_auto_train": delta_done,
+        "cloud_sync": eng.cloud_sync.get_status(),
         "stats": st,
         "versions": eng.lake.list_versions(limit=15),
     }
@@ -2375,6 +2397,7 @@ def api_learning_auto_cycle():
             )
         st = eng.lake.get_stats()
         eng._last_auto_train_pairs = int(st.get("total_new_pairs", 0))
+    eng.cloud_sync.schedule_sync(reason="auto_cycle", immediate=bool(upd.get("updated")))
     return {
         "harvest": harvest,
         **upd,
@@ -2532,6 +2555,7 @@ async def api_learning_import_bundle(
                 )
             eng._last_auto_train_pairs = int(eng.lake.get_stats().get("total_new_pairs", 0))
 
+    eng.cloud_sync.schedule_sync(reason="import_bundle", immediate=True)
     return {
         "filename": file.filename,
         "merge": merge_res,
@@ -2628,6 +2652,7 @@ def api_learning_update(payload: ContinualUpdatePayload):
         )
     res["stats"] = eng.lake.get_stats()
     res["model_version"] = eng.model_version
+    eng.cloud_sync.schedule_sync(reason="manual_update", immediate=bool(res.get("updated")))
     return res
 
 
@@ -2667,7 +2692,7 @@ def api_learning_versions():
 def main() -> None:
     import uvicorn
     host = os.environ.get("NAMPM_HOST", "0.0.0.0")
-    port = int(os.environ.get("NAMPM_PORT", "8000"))
+    port = int(os.environ.get("PORT", os.environ.get("NAMPM_PORT", "8000")))
     uvicorn.run("src.web_app:app", host=host, port=port, reload=False, log_level="info")
 
 

@@ -4,6 +4,7 @@ const DEFAULT_SERVER_URL = 'http://127.0.0.1:8000';
 
 const state = {
   serverUrl: DEFAULT_SERVER_URL,
+  bundledDefaultUrl: DEFAULT_SERVER_URL,
   tabId: null,
   extracted: {
     title: '',
@@ -116,20 +117,52 @@ function setServerPanelMsg(msg, kind = '') {
   el.className = `server-panel-msg${kind ? ` ${kind}` : ''}`;
 }
 
+function isCloudSpaceUrl(url) {
+  return /\.hf\.space$/i.test(String(url || '').replace(/^https?:\/\//i, '').split('/')[0]);
+}
+
 function syncServerUiBadges() {
   const isLocal = isLocalServerUrl(state.serverUrl);
+  const isCloud = isCloudSpaceUrl(state.serverUrl);
   const badge = $('server-mode-badge');
   const inp = $('server-url-input');
   if (inp) inp.value = state.serverUrl;
   if (badge) {
-    badge.textContent = isLocal ? 'Máy cá nhân' : 'Máy chủ nhóm';
+    badge.textContent = isCloud ? 'Đám mây 24/7' : (isLocal ? 'Máy cá nhân' : 'Máy chủ nhóm');
     badge.className = `tag${isLocal ? '' : ' tag-ok'}`;
   }
 }
 
+async function loadBundledServerConfig() {
+  try {
+    const res = await fetch(chrome.runtime.getURL('server_config.json'));
+    if (res.ok) {
+      const cfg = await res.json();
+      const cloudUrl = cfg.cloudServerUrl ? normalizeServerUrl(cfg.cloudServerUrl) : '';
+      const defUrl = normalizeServerUrl(cfg.defaultServerUrl || DEFAULT_SERVER_URL);
+      return { defaultServerUrl: cloudUrl || defUrl, cloudServerUrl: cloudUrl };
+    }
+  } catch {
+    // ignore missing config
+  }
+  return { defaultServerUrl: DEFAULT_SERVER_URL, cloudServerUrl: '' };
+}
+
 async function loadStoredServerUrl() {
-  const { serverUrl = DEFAULT_SERVER_URL } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER_URL });
-  state.serverUrl = normalizeServerUrl(serverUrl);
+  const cfg = await loadBundledServerConfig();
+  state.bundledDefaultUrl = cfg.defaultServerUrl;
+  const { serverUrl = '', userCustomServer = false } = await chrome.storage.local.get({
+    serverUrl: '',
+    userCustomServer: false,
+  });
+  if (userCustomServer && serverUrl) {
+    state.serverUrl = normalizeServerUrl(serverUrl);
+  } else if (cfg.cloudServerUrl) {
+    state.serverUrl = cfg.cloudServerUrl;
+    await chrome.storage.local.set({ serverUrl: cfg.cloudServerUrl, userCustomServer: false });
+  } else {
+    state.serverUrl = normalizeServerUrl(serverUrl || cfg.defaultServerUrl);
+  }
   syncServerUiBadges();
   return state.serverUrl;
 }
@@ -138,7 +171,10 @@ async function checkServer() {
   const el = $('server-status');
   const srvBtn = $('toggle-server-btn');
   const isLocal = isLocalServerUrl(state.serverUrl);
-  el.textContent = isLocal ? 'Đang kết nối AI cục bộ...' : 'Đang kết nối máy chủ nhóm...';
+  const isCloud = isCloudSpaceUrl(state.serverUrl);
+  el.textContent = isCloud
+    ? 'Đang kết nối đám mây 24/7...'
+    : (isLocal ? 'Đang kết nối AI cục bộ...' : 'Đang kết nối máy chủ nhóm...');
   el.className = 'brand-sub';
 
   try {
@@ -146,10 +182,13 @@ async function checkServer() {
       fetch(`${state.serverUrl}/api/health`),
       fetch(`${state.serverUrl}/api/target`),
     ]);
+    if (hRes.status === 503 && isCloud) {
+      throw new Error('WAKING_UP');
+    }
     if (!hRes.ok) throw new Error('offline');
     const data = await hRes.json();
     state.serverReady = true;
-    const prefix = isLocal ? 'Sẵn sàng' : 'Máy chủ nhóm';
+    const prefix = isCloud ? 'Đám mây 24/7' : (isLocal ? 'Sẵn sàng' : 'Máy chủ nhóm');
     const lakeItems = Number(data.lake_stats?.lake_items || 0);
     const lakePairs = Number(data.lake_stats?.total_new_pairs || 0);
     el.textContent = `${prefix} · NAM-PM ${data.use_v2 ? 'v2' : 'v1'} (${data.device.toUpperCase()})`;
@@ -169,13 +208,23 @@ async function checkServer() {
       state.activeTarget = tData.target || null;
     }
     return true;
-  } catch {
+  } catch (err) {
     state.serverReady = false;
-    el.textContent = isLocal ? 'Chưa bật máy chủ (cổng 8000)' : 'Mất kết nối máy chủ nhóm';
+    if (err?.message === 'WAKING_UP') {
+      el.textContent = 'Đám mây đang khởi động (~20s)...';
+      el.className = 'brand-sub';
+      setStatus('Máy chủ đám mây 24/7 vừa thức dậy sau thời gian nghỉ. Đợi khoảng 20 giây rồi bấm lại icon NAM-PM nhé!', '');
+      return false;
+    }
+    el.textContent = isCloud
+      ? 'Đám mây đang khởi động / ngoại tuyến'
+      : (isLocal ? 'Chưa bật máy chủ (cổng 8000)' : 'Mất kết nối máy chủ nhóm');
     el.className = 'brand-sub err';
     if (srvBtn) srvBtn.classList.add('needs-attn');
-    if (isLocal) {
-      setStatus('Chưa bật máy chủ trên máy này. Bấm đúp Bat_May_Chu_Chung_Cho_Nhom.bat, hoặc bấm nút "Máy chủ" ở góc trên để dán link nhóm.', 'err');
+    if (isCloud) {
+      setStatus(`Máy chủ đám mây ${state.serverUrl} đang khởi động hoặc đang build. Chờ 20–30 giây rồi thử lại.`, 'err');
+    } else if (isLocal) {
+      setStatus('Chưa bật máy chủ trên máy này. Hãy triển khai đám mây 24/7 (Trien_Khai_Dam_May_24_7.bat) hoặc bấm nút "Máy chủ" ở góc trên để dán link nhóm.', 'err');
     } else {
       setStatus(`Không kết nối được tới ${state.serverUrl}. Kiểm tra máy chủ chính đang bật hoặc bấm "Máy chủ" để dán link mới.`, 'err');
     }
@@ -1017,7 +1066,7 @@ async function extractAndBoot() {
   }
 }
 
-async function saveAndConnectServer(rawUrl) {
+async function saveAndConnectServer(rawUrl, isReset = false) {
   const normalized = normalizeServerUrl(rawUrl);
   try {
     const parsed = new URL(normalized);
@@ -1037,7 +1086,7 @@ async function saveAndConnectServer(rawUrl) {
   }
 
   state.serverUrl = normalized;
-  await chrome.storage.local.set({ serverUrl: normalized });
+  await chrome.storage.local.set({ serverUrl: normalized, userCustomServer: !isReset });
   syncServerUiBadges();
   setServerPanelMsg('Đang kiểm tra kết nối tới máy chủ...', '');
   const ok = await checkServer();
@@ -1071,7 +1120,7 @@ async function init() {
     }
   });
   $('btn-reset-server').addEventListener('click', () => {
-    saveAndConnectServer(DEFAULT_SERVER_URL);
+    saveAndConnectServer(state.bundledDefaultUrl || DEFAULT_SERVER_URL, true);
   });
 
   $('open-workbench-btn').addEventListener('click', async () => {

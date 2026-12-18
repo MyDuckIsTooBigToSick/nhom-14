@@ -12,16 +12,47 @@ function normalizeServerUrl(raw) {
   return s.replace(/\/+$/, '');
 }
 
+async function loadBundledConfig() {
+  try {
+    const res = await fetch(chrome.runtime.getURL('server_config.json'));
+    if (res.ok) {
+      const cfg = await res.json();
+      return {
+        defaultServerUrl: normalizeServerUrl(cfg.defaultServerUrl || DEFAULT_SERVER),
+        cloudServerUrl: cfg.cloudServerUrl ? normalizeServerUrl(cfg.cloudServerUrl) : '',
+      };
+    }
+  } catch {
+    // fallback to localhost default
+  }
+  return { defaultServerUrl: DEFAULT_SERVER, cloudServerUrl: '' };
+}
+
 async function getStoredServerUrl() {
-  const { serverUrl = DEFAULT_SERVER } = await chrome.storage.local.get({ serverUrl: DEFAULT_SERVER });
-  return normalizeServerUrl(serverUrl);
+  const cfg = await loadBundledConfig();
+  const { serverUrl = '', userCustomServer = false } = await chrome.storage.local.get({
+    serverUrl: '',
+    userCustomServer: false,
+  });
+  if (userCustomServer && serverUrl) {
+    return normalizeServerUrl(serverUrl);
+  }
+  if (cfg.cloudServerUrl) {
+    return cfg.cloudServerUrl;
+  }
+  return normalizeServerUrl(serverUrl || cfg.defaultServerUrl || DEFAULT_SERVER);
 }
 
 chrome.runtime.onInstalled.addListener(async () => {
-  const cur = await chrome.storage.local.get({ clipCount: 0, serverUrl: DEFAULT_SERVER });
+  const cfg = await loadBundledConfig();
+  const cur = await chrome.storage.local.get({ clipCount: 0, serverUrl: '', userCustomServer: false });
+  const nextUrl = (cur.userCustomServer && cur.serverUrl)
+    ? normalizeServerUrl(cur.serverUrl)
+    : (cfg.cloudServerUrl || normalizeServerUrl(cur.serverUrl || cfg.defaultServerUrl));
   await chrome.storage.local.set({
     clipCount: cur.clipCount || 0,
-    serverUrl: normalizeServerUrl(cur.serverUrl || DEFAULT_SERVER),
+    serverUrl: nextUrl,
+    userCustomServer: Boolean(cur.userCustomServer),
   });
   await chrome.action.setBadgeBackgroundColor({ color: '#e25822' });
 });
@@ -108,7 +139,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     (async () => {
       try {
         const serverUrl = normalizeServerUrl(message.serverUrl);
-        await chrome.storage.local.set({ serverUrl });
+        const userCustomServer = message.userCustomServer !== undefined ? Boolean(message.userCustomServer) : true;
+        await chrome.storage.local.set({ serverUrl, userCustomServer });
         sendResponse({ ok: true, serverUrl });
       } catch (err) {
         sendResponse({ ok: false, error: err.message });
