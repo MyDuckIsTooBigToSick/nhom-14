@@ -113,17 +113,20 @@ def _decode_data_url_or_fetch(image_data: Optional[str], image_url: Optional[str
             pass
     if image_url and image_url.startswith(("http://", "https://")):
         try:
-            req = urllib.request.Request(
-                image_url,
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                    ),
-                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                },
+            ref = "https://shopee.vn/" if ("susercontent" in image_url or "shopee" in image_url) else (
+                "https://www.lazada.vn/" if ("slatic" in image_url or "lazada" in image_url) else ""
             )
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            hdrs = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            }
+            if ref:
+                hdrs["Referer"] = ref
+            req = urllib.request.Request(image_url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=5) as resp:
                 return Image.open(io.BytesIO(resp.read())).convert("RGB")
         except Exception:
             pass
@@ -658,9 +661,17 @@ class WorkbenchEngine:
             )
         return item
 
-    def add_clips_batch(self, raw_items: List[Dict[str, Any]], auto_harvest: bool = True) -> Dict[str, Any]:
+    def add_clips_batch(
+        self,
+        raw_items: List[Dict[str, Any]],
+        auto_harvest: bool = True,
+        save_to_inbox: bool = True,
+    ) -> Dict[str, Any]:
         """Parallel-fetch images, persist unlimited batch into Live Data Lake, and auto-harvest training pairs."""
         existing_keys = {(c["title"].strip().lower(), c.get("page_url", "").strip()) for c in self.clips}
+        for c in self.catalog_items:
+            if c.get("category") in ("extension_clip", "live_ingested"):
+                existing_keys.add((c["title"].strip().lower(), c.get("page_url", "").strip()))
         to_fetch = []
         for it in raw_items[:45]:
             t = (it.get("title") or "").strip()
@@ -724,9 +735,10 @@ class WorkbenchEngine:
             e_t = self.extractor.encode_texts(txts, batch_size=64).astype(np.float32)
         q_t = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
 
-        for rec in reversed(new_records):
-            self.clips.insert(0, rec)
-        self._save_clips()
+        if save_to_inbox:
+            for rec in reversed(new_records):
+                self.clips.insert(0, rec)
+            self._save_clips()
 
         lake_batch_items = []
         for idx, rec in enumerate(new_records):
@@ -1265,7 +1277,7 @@ class WorkbenchEngine:
             return it, im
 
         fetched, seen_keys = [], set()
-        for it in raw_items[:45]:
+        for it in raw_items[:65]:
             k = ((it.get("title") or "").strip().lower()[:45], (it.get("page_url") or "").strip())
             if k in seen_keys:
                 continue
@@ -1273,7 +1285,7 @@ class WorkbenchEngine:
             fetched.append(it)
 
         loaded = []
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=16) as pool:
             for r in pool.map(_fetch, fetched):
                 if r is not None:
                     loaded.append(r)
@@ -1336,9 +1348,33 @@ class WorkbenchEngine:
                 variants_b=it.get("variants") or None,
             )
             p_eff = float(p_nam[idx])
-            if aud.get("matched_variant") and not aud["has_conflict"]:
-                p_eff = max(p_eff, min(0.92, 0.35 * max(0.50, float(sim_i[idx])) + 0.65 * ce_list[idx]["combined_text_prob"] + 0.10))
+            ce_p = float(ce_list[idx]["ce_prob"])
+            comb_txt_p = float(ce_list[idx]["combined_text_prob"])
+            cos_i_val = float(sim_i[idx])
+            cos_t_val = float(sim_t[idx])
+            img_missing_b = bool(q_i2_np[idx, 0] > 0.5)
+
+            # In live marketplace scans, lazy-loaded cards may lack an image or have a different promo cover:
+            # rescue clear text+lexical matches via Cross-Encoder when there is NO SKU conflict!
+            if not aud["has_conflict"]:
+                if aud.get("matched_variant"):
+                    p_eff = max(p_eff, min(0.92, 0.35 * max(0.50, cos_i_val) + 0.65 * comb_txt_p + 0.10))
+                elif img_missing_b and (ce_p >= 0.55 or comb_txt_p >= 0.52):
+                    p_eff = max(p_eff, min(0.88, 0.75 * comb_txt_p + 0.25 * max(0.0, cos_t_val)))
+                elif ce_p >= 0.65 and comb_txt_p >= 0.55 and (cos_i_val >= 0.52 or img_missing_b):
+                    p_eff = max(p_eff, min(0.86, 0.55 * comb_txt_p + 0.35 * max(0.45, cos_i_val) + 0.08))
+
             p_cal = apply_sku_calibration(p_eff, aud)
+            is_exact = bool((not aud["has_conflict"]) and p_cal >= min(0.44, self.nampm_th))
+            is_similar = bool(
+                (not is_exact)
+                and (not aud["has_conflict"])
+                and (
+                    p_cal >= 0.30
+                    or (ce_p >= 0.55 and comb_txt_p >= 0.48)
+                )
+            )
+            match_tier = "exact" if is_exact else ("similar" if is_similar else ("conflict" if aud["has_conflict"] else "other"))
             blob = pack_pair_feature_dict(
                 e_i1, e_i2_np[idx], e_t1, e_t2_np[idx],
                 q_i1, q_i2_np[idx], q_t1, q_t2_np[idx],
@@ -1350,25 +1386,32 @@ class WorkbenchEngine:
                     title_a=target_title, title_b=title, feat_blob=blob,
                     pred_prob=p_cal, uncertainty=float(unc_arr[idx]), ood_score=target_ood, domain="live_scan",
                 )
+            p_raw = (it.get("price") or "").strip()
             scored.append(
                 {
                     "id": f"live_{idx}",
                     "title": title,
-                    "price": (it.get("price") or "").strip(),
+                    "price": p_raw,
+                    "price_num": parse_price_vnd(p_raw),
+                    "sold": (it.get("sold") or "").strip(),
+                    "location": (it.get("location") or "").strip(),
                     "source": (it.get("source") or "Sàn TMĐT").strip(),
                     "category_label": f"Quét trực tiếp · {(it.get('source') or 'Sàn').strip()}",
                     "page_url": (it.get("page_url") or "").strip(),
-                    "image_url": _img_to_data_url(im, max_side=240),
+                    "image_url": _img_to_data_url(im, max_side=200),
+                    "raw_image_url": (it.get("image_url") or "").strip(),
                     "nampm_prob": round(p_cal, 4),
                     "nampm_neural_prob": round(float(p_nam[idx]), 4),
                     "naive_prob": round(float(p_naive[idx]), 4),
-                    "is_match": bool(p_cal >= self.nampm_th),
+                    "is_match": is_exact,
+                    "is_exact_match": is_exact,
+                    "match_tier": match_tier,
                     "g_img": round(float(g_img[idx]), 4),
                     "g_txt": round(float(g_txt[idx]), 4),
                     "g_cross": round(float(g_cross[idx]), 4),
-                    "cos_img": round(float(sim_i[idx]), 4),
-                    "cos_txt": round(float(sim_t[idx]), 4),
-                    "ce_prob": round(float(ce_list[idx]["ce_prob"]), 4),
+                    "cos_img": round(cos_i_val, 4),
+                    "cos_txt": round(cos_t_val, 4),
+                    "ce_prob": round(ce_p, 4),
                     "uncertainty": round(float(unc_arr[idx]), 4),
                     "ood_score": round(target_ood, 4),
                     "pair_token": ptok,
@@ -1381,7 +1424,11 @@ class WorkbenchEngine:
                 }
             )
 
-        scored.sort(key=lambda r: -(r["nampm_prob"] + 0.12 * (r["g_img"] * r["cos_img"] + r["g_txt"] * r["cos_txt"])))
+        scored.sort(key=lambda r: -(
+            (1.0 if r["match_tier"] == "exact" else (0.45 if r["match_tier"] == "similar" else 0.0))
+            + r["nampm_prob"]
+            + 0.12 * (r["g_img"] * r["cos_img"] + r["g_txt"] * r["cos_txt"])
+        ))
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         harvest_res = None
@@ -1394,12 +1441,16 @@ class WorkbenchEngine:
                 "id": target["id"],
                 "title": target_title,
                 "price": target.get("price", ""),
+                "price_num": parse_price_vnd(target.get("price", "")),
                 "source": target.get("source", ""),
                 "image_url": target["image_url"],
                 "variants": target_variants,
             },
             "total_scanned": len(scored),
             "matched_count": sum(1 for r in scored if r["is_match"]),
+            "exact_count": sum(1 for r in scored if r["match_tier"] == "exact"),
+            "similar_count": sum(1 for r in scored if r["match_tier"] == "similar"),
+            "conflict_count": sum(1 for r in scored if r["match_tier"] == "conflict"),
             "threshold": round(self.nampm_th, 3),
             "naive_threshold": round(self.naive_th, 3),
             "elapsed_ms": elapsed_ms,
@@ -1693,11 +1744,11 @@ def api_ingest_clip(payload: ClipIngestPayload):
         search_res = eng.search_catalog(
             query_img=img,
             query_title=clip["title"],
-            top_k=5,
+            top_k=12,
             exclude_id=clip["id"],
             query_variants=clip.get("variants") or None,
         )
-        resp["quick_matches"] = search_res["results"][:3]
+        resp["quick_matches"] = search_res["results"][:10]
         resp["telemetry"] = search_res["telemetry"]
     return resp
 
@@ -1750,13 +1801,31 @@ def api_cluster_benchmark(
     return res
 
 
+class ClusterTextPayload(BaseModel):
+    items: List[Dict[str, Any]]
+    threshold: Optional[float] = None
+
+
 @app.post("/api/cluster/clips")
-def api_cluster_clips(threshold: Optional[float] = Form(None)):
+def api_cluster_clips(
+    threshold: Optional[float] = Form(None),
+    clip_ids: Optional[str] = Form(None),
+):
     eng = get_engine()
     if not eng.clips:
-        raise HTTPException(status_code=400, detail="Hộp thư tiện ích chưa có sản phẩm nào để gom cụm.")
+        raise HTTPException(status_code=400, detail="Chưa có sản phẩm nào được bắt từ trình duyệt để gom cụm.")
+    selected_set = None
+    if clip_ids:
+        parsed_ids = [x.strip() for x in clip_ids.split(",") if x.strip()]
+        if parsed_ids:
+            selected_set = set(parsed_ids)
+
+    source_clips = [c for c in eng.clips if (selected_set is None or c["id"] in selected_set)]
+    if len(source_clips) < 2:
+        raise HTTPException(status_code=400, detail="Cần chọn ít nhất 2 sản phẩm để hệ thống so sánh và gom cụm.")
+
     records = []
-    for c in eng.clips[:150]:
+    for c in source_clips[:150]:
         try:
             im = Image.open(c["image_path"]).convert("RGB")
         except Exception:
@@ -1778,6 +1847,101 @@ def api_cluster_clips(threshold: Optional[float] = Form(None)):
             }
         )
     res = run_multimodal_clustering(eng, records, threshold_override=threshold)
+    eng.last_cluster_export = res.pop("rows_for_export", [])
+    return res
+
+
+@app.post("/api/cluster/text")
+def api_cluster_text(payload: ClusterTextPayload):
+    """Cluster a quick pasted list of product lines (title | price | source) without needing a CSV file."""
+    eng = get_engine()
+    raw_items = payload.items or []
+    records = []
+    placeholder_img = make_missing_image((224, 224))
+    placeholder_url = _img_to_data_url(placeholder_img, max_side=120)
+
+    for idx, item in enumerate(raw_items[:120]):
+        title = str(item.get("title") or "").strip()
+        if not title:
+            continue
+        p_raw = str(item.get("price") or "").strip()
+        src = str(item.get("source") or "Nhập tay").strip() or "Nhập tay"
+        page_url = str(item.get("page_url") or "").strip()
+        records.append(
+            {
+                "id": f"txt_{idx + 1}",
+                "gt_cluster": None,
+                "title": title,
+                "pil_img": placeholder_img,
+                "image_url": placeholder_url,
+                "price_num": parse_price_vnd(p_raw),
+                "price_raw": p_raw,
+                "source": src,
+                "page_url": page_url,
+                "variants": [],
+                "noise_tag": "Chỉ có tiêu đề",
+            }
+        )
+    if len(records) < 2:
+        raise HTTPException(status_code=400, detail="Cần nhập ít nhất 2 dòng sản phẩm để gom cụm.")
+    res = run_multimodal_clustering(eng, records, threshold_override=payload.threshold)
+    eng.last_cluster_export = res.pop("rows_for_export", [])
+    return res
+
+
+@app.post("/api/cluster/live-items")
+def api_cluster_live_items(payload: ClusterTextPayload):
+    """Directly cluster all visible product cards scraped from the active Shopee/Lazada screen."""
+    eng = get_engine()
+    raw_items = payload.items or []
+    deduped, seen = [], set()
+    for it in raw_items[:65]:
+        title = str(it.get("title") or "").strip()
+        url = str(it.get("page_url") or "").strip()
+        if not title:
+            continue
+        k = (title.lower()[:45], url)
+        if k in seen:
+            continue
+        seen.add(k)
+        deduped.append(it)
+
+    if len(deduped) < 2:
+        raise HTTPException(status_code=400, detail="Cần ít nhất 2 sản phẩm hiển thị trên màn hình để gom nhóm.")
+
+    def _load(it: Dict[str, Any]):
+        im = _decode_data_url_or_fetch(it.get("image_data"), it.get("image_url"))
+        if im is None:
+            im = make_missing_image((224, 224))
+        return it, im
+
+    loaded = []
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        for pair in pool.map(_load, deduped):
+            loaded.append(pair)
+
+    records = []
+    for idx, (it, im) in enumerate(loaded):
+        title = str(it.get("title") or "").strip()
+        p_raw = str(it.get("price") or "").strip()
+        raw_img_url = str(it.get("image_url") or "").strip()
+        records.append(
+            {
+                "id": f"scr_{idx + 1}",
+                "gt_cluster": None,
+                "title": title,
+                "pil_img": im,
+                "image_url": raw_img_url if raw_img_url.startswith("http") else _img_to_data_url(im, max_side=160),
+                "price_num": parse_price_vnd(p_raw),
+                "price_raw": p_raw,
+                "source": str(it.get("source") or "Shopee").strip(),
+                "page_url": str(it.get("page_url") or "").strip(),
+                "variants": it.get("variants") or [],
+                "noise_tag": "Sạch",
+            }
+        )
+
+    res = run_multimodal_clustering(eng, records, threshold_override=payload.threshold)
     eng.last_cluster_export = res.pop("rows_for_export", [])
     return res
 
@@ -1848,12 +2012,17 @@ def api_cluster_export_csv():
 
 class BatchClipPayload(BaseModel):
     items: List[Dict[str, Any]]
+    passive_lake_only: bool = False
 
 
 @app.post("/api/clips/batch")
 def api_ingest_clips_batch(payload: BatchClipPayload):
     eng = get_engine()
-    return eng.add_clips_batch(payload.items, auto_harvest=True)
+    return eng.add_clips_batch(
+        payload.items,
+        auto_harvest=True,
+        save_to_inbox=not payload.passive_lake_only,
+    )
 
 
 @app.get("/api/clips")

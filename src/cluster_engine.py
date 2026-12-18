@@ -365,7 +365,7 @@ def run_multimodal_clustering(
                     p_eff = pn
                 p_cal = apply_sku_calibration(p_eff, aud)
 
-                if has_conf and (pn >= 0.35 or ci >= 0.65):
+                if has_conf and (pn >= 0.30 or ci >= 0.65 or ct >= 0.65):
                     blocked_conflicts.append(
                         {
                             "title_a": txts[u],

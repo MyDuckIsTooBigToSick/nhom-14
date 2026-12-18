@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NAM-PM Clipper</title>
+  <title>NAM-PM · Danh sách shop tương tự</title>
   <link rel="stylesheet" href="popup.css">
 </head>
 <body>
@@ -17,64 +17,101 @@
         </svg>
       </div>
       <div>
-        <div class="brand-name">NAM-PM Clipper</div>
-        <div class="brand-sub" id="server-status">Đang kiểm tra máy chủ...</div>
+        <div class="brand-name">NAM-PM · So giá & Gom shop</div>
+        <div class="brand-sub" id="server-status">Đang kết nối AI cục bộ...</div>
       </div>
     </div>
-    <button type="button" class="btn-link" id="open-workbench-btn">Mở Workbench</button>
+    <button type="button" class="btn-link" id="open-workbench-btn">Workbench</button>
   </header>
 
   <main class="body">
-    <!-- Live Search-Page Scanner Card (appears on Shopee/Lazada/Tiki search results!) -->
-    <section id="batch-card" class="batch-card hidden" aria-label="Quét trực tiếp trang tìm kiếm">
-      <div class="batch-head">
-        <span class="batch-title" id="batch-title">Trang tìm kiếm trên sàn</span>
-        <span class="tag mono" id="batch-count">0 shop</span>
+    <!-- MODE A: Multi-Product Screen (Shopee/Lazada Search, Category, Shop page) -->
+    <section id="screen-mode" class="hidden" aria-label="Danh sách shop trên màn hình hiện tại">
+      <div class="screen-head">
+        <div>
+          <div class="screen-title" id="screen-title">Các shop trên màn hình Shopee</div>
+          <div class="screen-sub" id="screen-sub">Tự động lọc hàng giống & xếp giá rẻ nhất</div>
+        </div>
+        <div class="screen-head-actions">
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-pin-overlay" title="Mở bảng danh sách nổi ngay trên trang Shopee">Ghim lên trang</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btn-rescan-screen">Quét lại</button>
+        </div>
       </div>
+
       <div id="active-target-box" class="target-mini hidden">
-        <span class="field-label">Mẫu đang đối chiếu:</span>
+        <div class="target-mini-head">
+          <span class="field-label">Đang đối chiếu với sản phẩm:</span>
+          <button type="button" class="btn-link btn-xs" id="btn-clear-target">Đổi sang gom cả trang</button>
+        </div>
         <div class="target-mini-title" id="active-target-title"></div>
       </div>
-      <div class="actions">
-        <button type="button" class="btn btn-primary" id="btn-scan-page">Quét & xếp hạng shop trang này</button>
-        <button type="button" class="btn btn-secondary" id="btn-batch-ingest">Chỉ nạp tất cả vào kho cục bộ</button>
+
+      <div class="list-controls" id="screen-list-controls">
+        <div class="pill-row" id="screen-tabs"></div>
+        <div class="sort-row" id="screen-sort-row">
+          <span class="field-label" id="screen-list-hint">Bấm vào shop để mở trang mua</span>
+          <div class="sort-btns">
+            <button type="button" class="sort-btn active" data-sort="price">Giá rẻ nhất</button>
+            <button type="button" class="sort-btn" data-sort="score">Giống nhất</button>
+          </div>
+        </div>
       </div>
+
+      <div id="screen-results" class="results-scroll"></div>
     </section>
 
-    <!-- Single Product Preview Card -->
-    <div id="single-card" class="preview-card">
-      <img id="prod-img" class="prod-img" alt="Ảnh sản phẩm đọc từ tab hiện tại">
-      <div class="prod-meta">
-        <div class="meta-row">
-          <span class="tag" id="prod-source">Trình duyệt</span>
-          <span class="price mono" id="prod-price"></span>
+    <!-- MODE B: Single Product Page (Shopee/Lazada product detail) -->
+    <section id="single-mode" class="hidden" aria-label="Tìm shop bán sản phẩm này">
+      <div class="preview-card">
+        <img id="prod-img" class="prod-img" alt="Ảnh sản phẩm đang xem">
+        <div class="prod-meta">
+          <div class="meta-row">
+            <span class="tag" id="prod-source">Shopee</span>
+            <span class="price mono" id="prod-price"></span>
+          </div>
+          <textarea id="prod-title" class="textarea" rows="2" placeholder="Đang đọc tên sản phẩm..."></textarea>
+          <input type="text" id="prod-variant" class="input" placeholder="Bỏ trống để tìm mọi màu / phân loại (khuyên dùng)">
+          <div id="variants-found-note" class="variants-note hidden"></div>
         </div>
-        <label class="field-label" for="prod-title">Tiêu đề sản phẩm</label>
-        <textarea id="prod-title" class="textarea" rows="3" placeholder="Đang đọc tiêu đề từ trang..."></textarea>
-        <label class="field-label" for="prod-variant">Phân loại đang chọn (để trống nếu muốn khớp mọi Loại)</label>
-        <input type="text" id="prod-variant" class="input" placeholder="Tự đọc từ nút Loại đang tích...">
-        <div id="variants-found-note" class="variants-note hidden"></div>
       </div>
-    </div>
 
-    <div id="single-actions" class="actions">
-      <button type="button" class="btn btn-primary" id="btn-search">Lưu & đối khớp trong kho (1.490+ SP)</button>
-      <div class="actions-pair">
-        <button type="button" class="btn btn-secondary" id="btn-slot-a">Đặt vào ô A</button>
-        <button type="button" class="btn btn-secondary" id="btn-slot-b">Đặt vào ô B</button>
+      <div class="actions">
+        <div class="actions-pair">
+          <button type="button" class="btn btn-primary" id="btn-find-shopee">Tìm tất cả shop Shopee</button>
+          <button type="button" class="btn btn-secondary" id="btn-find-lazada">Tìm trên Lazada</button>
+        </div>
+        <div class="helper-note">1 chạm: Tự mở trang tìm kiếm và hiện danh sách toàn bộ shop bán giống món này ngay trên màn hình, xếp từ giá rẻ nhất.</div>
       </div>
-      <button type="button" class="btn btn-secondary" id="btn-open-cluster">Mở gom cụm toàn bộ tin đã bắt</button>
-    </div>
 
+      <section id="instant-matches-sec" class="matches-box hidden" aria-label="Các shop tương tự tìm thấy ngay">
+        <div class="matches-head">
+          <span id="instant-matches-title">Shop tương tự tìm thấy ngay</span>
+          <button type="button" class="btn-link btn-xs" id="btn-pin-single-overlay">Ghim lên trang</button>
+        </div>
+        <div id="instant-matches-list" class="results-scroll results-scroll-sm"></div>
+      </section>
+    </section>
+
+    <!-- Status / Error Message -->
     <div id="status-box" class="status-box hidden" role="status" aria-live="polite"></div>
 
-    <section id="matches-box" class="matches-box hidden" aria-label="Kết quả khớp nhanh">
-      <div class="matches-head">
-        <span>Top 3 ứng viên (NAM-PM)</span>
-        <button type="button" class="btn-link" id="open-detail-btn">Xem đầy đủ</button>
-      </div>
-      <div id="matches-list" class="matches-list"></div>
-    </section>
+    <!-- Safe Opt-In Passive Auto-Learning Bar (learns from pages YOU browse, zero bot crawling) -->
+    <label class="auto-learn-bar" title="Khi bật, tiện ích tự động lưu sản phẩm trên các trang Shopee/Lazada bạn đang tự xem vào kho AI cục bộ (không tự crawl ngầm, không dính CAPTCHA)">
+      <span class="auto-learn-left">
+        <input type="checkbox" id="toggle-auto-learn" checked>
+        <span>Tự nạp dữ liệu AI khi bạn lướt Shopee / Lazada</span>
+      </span>
+      <span class="tag mono" id="auto-learn-count">Đang bật</span>
+    </label>
+
+    <!-- Compact Tools Footer for Advanced Demo (Compare 1-1 / Cluster Workbench) -->
+    <footer class="tools-foot" id="tools-foot">
+      <button type="button" class="btn-link btn-xs" id="btn-slot-a">Đặt ô A</button>
+      <span class="sep">·</span>
+      <button type="button" class="btn-link btn-xs" id="btn-slot-b">Đặt ô B</button>
+      <span class="sep">·</span>
+      <button type="button" class="btn-link btn-xs" id="btn-open-cluster">Mở Gom cụm đầy đủ</button>
+    </footer>
   </main>
 
   <script src="popup.js"></script>

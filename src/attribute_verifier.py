@@ -181,6 +181,140 @@ VARIANT_GROUPS: Dict[str, List[Tuple[str, str, List[str]]]] = {
     ],
 }
 
+# Broad cross-domain brand registry (ASCII / diacritic-free patterns) to prevent
+# cross-brand false matches within the same category (e.g., Mediheal != Carmex != Omi Menturm != Vaseline).
+BRAND_PATTERNS: List[Tuple[str, str, List[str]]] = [
+    # Lip care, Skincare & Cosmetics
+    ("mediheal", "Mediheal", [r"\bmediheal\b", r"\bpantenolips\b", r"\blabocare\b"]),
+    ("carmex", "Carmex", [r"\bcarmex\b"]),
+    ("omi_menturm", "Omi Menturm", [r"\bomi\s+menturm\b", r"\bmenturm\b", r"\bomi\s+brotherhood\b"]),
+    ("vaseline", "Vaseline", [r"\bvaseline\b"]),
+    ("dhc", "DHC", [r"\bdhc\b"]),
+    ("cocoon", "Cocoon", [r"\bcocoon\b"]),
+    ("cerave", "CeraVe", [r"\bcerave\b"]),
+    ("cetaphil", "Cetaphil", [r"\bcetaphil\b"]),
+    ("la_roche_posay", "La Roche-Posay", [r"\bla\s*roche\s*posay\b", r"\blrp\b"]),
+    ("bioderma", "Bioderma", [r"\bbioderma\b"]),
+    ("loreal", "L'Oréal", [r"\bl\s*oreal\b", r"\bloreal\b"]),
+    ("garnier", "Garnier", [r"\bgarnier\b"]),
+    ("nivea", "Nivea", [r"\bnivea\b"]),
+    ("eucerin", "Eucerin", [r"\beucerin\b"]),
+    ("neutrogena", "Neutrogena", [r"\bneutrogena\b"]),
+    ("innisfree", "Innisfree", [r"\binnisfree\b"]),
+    ("laneige", "Laneige", [r"\blaneige\b"]),
+    ("senka", "Senka", [r"\bsenka\b"]),
+    ("anessa", "Anessa", [r"\banessa\b"]),
+    ("sunplay", "Sunplay", [r"\bsunplay\b", r"\bskin aqua\b"]),
+    ("klairs", "Klairs", [r"\bklairs\b"]),
+    ("the_ordinary", "The Ordinary", [r"\bthe ordinary\b"]),
+    ("some_by_mi", "Some By Mi", [r"\bsome by mi\b"]),
+    ("skin1004", "Skin1004", [r"\bskin1004\b"]),
+    ("cosrx", "COSRX", [r"\bcosrx\b"]),
+    ("torriden", "Torriden", [r"\btorriden\b"]),
+    ("hada_labo", "Hada Labo", [r"\bhada labo\b"]),
+    ("simple", "Simple", [r"\bsimple\b(?=\s+(?:sua rua mat|tay trang|toner|gel|kind|micellar|cleanser))"]),
+    ("paulas_choice", "Paula's Choice", [r"\bpaula'?s\s+choice\b"]),
+    ("obagi", "Obagi", [r"\bobagi\b"]),
+    ("black_rouge", "Black Rouge", [r"\bblack rouge\b"]),
+    ("romand", "Rom&nd", [r"\bromand\b", r"\brom&nd\b"]),
+    ("3ce", "3CE", [r"\b3ce\b"]),
+    ("maybelline", "Maybelline", [r"\bmaybelline\b"]),
+    ("dior", "Dior", [r"\bdior\b"]),
+    ("ysl", "YSL", [r"\bysl\b", r"\byves saint laurent\b"]),
+    ("lipice", "LipIce", [r"\blipice\b"]),
+    ("rohto", "Rohto", [r"\brohto\b"]),
+    ("astrid", "Astrid", [r"\bastrid\b"]),
+    ("colab", "COLAB", [r"\bcolab\b"]),
+    ("sudocrem", "Sudocrem", [r"\bsudocrem\b"]),
+    ("dove", "Dove", [r"\bdove\b"]),
+    ("head_shoulders", "Head & Shoulders", [r"\bhead\s*(?:&|and)?\s*shoulders\b"]),
+    ("sunsilk", "Sunsilk", [r"\bsunsilk\b"]),
+    ("pantene", "Pantene", [r"\bpantene\b"]),
+    ("tresemme", "TRESemmé", [r"\btresemme\b"]),
+    ("lifebuoy", "Lifebuoy", [r"\blifebuoy\b"]),
+    ("ponds", "Pond's", [r"\bpond'?s\b"]),
+    # Electronics, Tech & Accessories
+    ("apple", "Apple", [r"\bapple\b", r"\biphone\b", r"\bmacbook\b", r"\bipad\b", r"\bairpods\b"]),
+    ("samsung", "Samsung", [r"\bsamsung\b", r"\bgalaxy\b"]),
+    ("xiaomi", "Xiaomi", [r"\bxiaomi\b", r"\bredmi\b", r"\bpoco\b", r"\bmijia\b"]),
+    ("oppo", "OPPO", [r"\boppo\b"]),
+    ("vivo", "Vivo", [r"\bvivo\b"]),
+    ("realme", "Realme", [r"\brealme\b"]),
+    ("sony", "Sony", [r"\bsony\b"]),
+    ("lg", "LG", [r"\blg\b(?=\s+(?:tivi|tv|may|tu|dieu hoa|man hinh|oled|uhd|inverter))"]),
+    ("logitech", "Logitech", [r"\blogitech\b"]),
+    ("razer", "Razer", [r"\brazer\b"]),
+    ("keychron", "Keychron", [r"\bkeychron\b"]),
+    ("akko", "Akko", [r"\bakko\b"]),
+    ("corsair", "Corsair", [r"\bcorsair\b"]),
+    ("asus", "ASUS", [r"\basus\b", r"\brog\b", r"\btuf\b", r"\bvivobook\b", r"\bzenbook\b"]),
+    ("acer", "Acer", [r"\bacer\b", r"\bnitro\b"]),
+    ("dell", "Dell", [r"\bdell\b", r"\binspiron\b", r"\bxps\b"]),
+    ("hp", "HP", [r"\bhp\b(?=\s+(?:laptop|pavilion|envy|victus|may in|laserjet|probook|elitebook))"]),
+    ("lenovo", "Lenovo", [r"\blenovo\b", r"\bthinkpad\b", r"\bideapad\b", r"\blegion\b"]),
+    ("msi", "MSI", [r"\bmsi\b"]),
+    ("gigabyte", "Gigabyte", [r"\bgigabyte\b", r"\baorus\b"]),
+    ("canon", "Canon", [r"\bcanon\b"]),
+    ("epson", "Epson", [r"\bepson\b"]),
+    ("brother", "Brother", [r"\bbrother\b(?=\s+(?:may in|hl|dcp|mfc|toner|muc))"]),
+    ("imou", "Imou", [r"\bimou\b"]),
+    ("ezviz", "Ezviz", [r"\bezviz\b"]),
+    ("tp_link", "TP-Link", [r"\btp\s*link\b", r"\btapo\b"]),
+    ("ugreen", "UGREEN", [r"\bugreen\b"]),
+    ("baseus", "Baseus", [r"\bbaseus\b"]),
+    ("anker", "Anker", [r"\banker\b"]),
+    ("jbl", "JBL", [r"\bjbl\b"]),
+    ("marshall", "Marshall", [r"\bmarshall\b"]),
+    ("bose", "Bose", [r"\bbose\b"]),
+    ("sandisk", "SanDisk", [r"\bsandisk\b"]),
+    ("kingston", "Kingston", [r"\bkingston\b"]),
+    ("70mai", "70mai", [r"\b70mai\b"]),
+    ("vietmap", "Vietmap", [r"\bvietmap\b"]),
+    ("casio", "Casio", [r"\bcasio\b"]),
+    # Home & Kitchen Appliances
+    ("sunhouse", "Sunhouse", [r"\bsunhouse\b"]),
+    ("kangaroo", "Kangaroo", [r"\bkangaroo\b"]),
+    ("philips", "Philips", [r"\bphilips\b"]),
+    ("locknlock", "Lock&Lock", [r"\block\s*&?\s*lock\b", r"\blocknlock\b"]),
+    ("elmich", "Elmich", [r"\belmich\b"]),
+    ("bluestone", "BlueStone", [r"\bbluestone\b"]),
+    ("panasonic", "Panasonic", [r"\bpanasonic\b"]),
+    ("sharp", "Sharp", [r"\bsharp\b"]),
+    ("toshiba", "Toshiba", [r"\btoshiba\b"]),
+    ("electrolux", "Electrolux", [r"\belectrolux\b"]),
+    ("midea", "Midea", [r"\bmidea\b"]),
+    ("bear", "Bear", [r"\bbear\b(?=\s+(?:noi|may|bep|am|chao|lo|nuong|hap|xay))"]),
+    ("deerma", "Deerma", [r"\bdeerma\b"]),
+    ("roborock", "Roborock", [r"\broborock\b"]),
+    ("ecovacs", "Ecovacs", [r"\becovacs\b"]),
+    ("dreame", "Dreame", [r"\bdreame\b"]),
+    ("dyson", "Dyson", [r"\bdyson\b"]),
+    # Apparel, Sports, Auto, Music, FMCG
+    ("nike", "Nike", [r"\bnike\b"]),
+    ("adidas", "Adidas", [r"\badidas\b"]),
+    ("puma", "Puma", [r"\bpuma\b"]),
+    ("converse", "Converse", [r"\bconverse\b"]),
+    ("vans", "Vans", [r"\bvans\b"]),
+    ("uniqlo", "Uniqlo", [r"\buniqlo\b"]),
+    ("yonex", "Yonex", [r"\byonex\b"]),
+    ("lining", "Li-Ning", [r"\bli\s*ning\b", r"\blining\b"]),
+    ("yamaha", "Yamaha", [r"\byamaha\b"]),
+    ("motul", "Motul", [r"\bmotul\b"]),
+    ("castrol", "Castrol", [r"\bcastrol\b"]),
+    ("ensure", "Ensure", [r"\bensure\b"]),
+    ("vinamilk", "Vinamilk", [r"\bvinamilk\b"]),
+    ("optimum_nutrition", "Optimum Nutrition", [r"\boptimum nutrition\b", r"\bgold standard\b"]),
+    ("trung_nguyen", "Trung Nguyên", [r"\btrung nguyen\b", r"\bg7\b"]),
+    ("nescafe", "Nescafé", [r"\bnescafe\b"]),
+    ("heineken", "Heineken", [r"\bheineken\b"]),
+    ("tiger", "Tiger", [r"\btiger\b(?=\s+(?:bia|crystal|lon|thung))"]),
+    ("huggies", "Huggies", [r"\bhuggies\b"]),
+    ("pampers", "Pampers", [r"\bpampers\b"]),
+    ("bobby", "Bobby", [r"\bbobby\b"]),
+    ("moony", "Moony", [r"\bmoony\b"]),
+    ("merries", "Merries", [r"\bmerries\b"]),
+]
+
 # Universal hardware/product edition tiers
 EDITION_TIERS: List[Tuple[str, str, str]] = [
     ("pro_max", "Pro Max", r"\bpro\s+max\b"),
@@ -287,6 +421,8 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
     if not s_ascii_orig or len(s_ascii_orig) < 3:
         return {
             "empty": True,
+            "brands": [],
+            "brand_labels": {},
             "types": [],
             "type_labels": {},
             "variants": [],
@@ -307,6 +443,15 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
     s = _clean_promo_for_attr(s_ascii_orig)
     s_nodash = re.sub(r"[-/]+", " ", s)
     s_nodash = re.sub(r"\s+", " ", s_nodash).strip()
+
+    # 0. Brand Extraction (diacritic-invariant, excludes free-gift tails)
+    s_no_gift_early = re.sub(r"\b(?:tang kem|tang|kem theo|qua tang)\b.*$", " ", s_nodash).strip()
+    brands: List[str] = []
+    brand_labels: Dict[str, str] = {}
+    for bkey, blbl, bpats in BRAND_PATTERNS:
+        if any(re.search(p, s_no_gift_early) for p in bpats):
+            brands.append(bkey)
+            brand_labels[bkey] = blbl
 
     # 1. Accessory / Replacement-Part Head Detection
     # Strip trailing free-gift clauses ("tặng bao đàn", "tặng kèm ốp lưng", "tặng dây sạc") so gifts never flip main product -> accessory!
@@ -471,6 +616,8 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
 
     return {
         "empty": False,
+        "brands": brands,
+        "brand_labels": brand_labels,
         "types": types,
         "type_labels": type_labels,
         "variants": variants,
@@ -639,6 +786,22 @@ def verify_sku_consistency(
         matches.append(f"Khớp phân loại con (phía {matched_variant['side']}): {matched_variant['variant']}")
 
     if not aa["empty"] and not ab["empty"]:
+        # -1. Brand Contradiction (e.g., Mediheal != Carmex != Omi Menturm != Vaseline)
+        set_ba, set_bb = set(aa.get("brands", [])), set(ab.get("brands", []))
+        if set_ba and set_bb and not (set_ba & set_bb):
+            lbl_a = " / ".join(aa["brand_labels"][k] for k in aa["brands"][:2])
+            lbl_b = " / ".join(ab["brand_labels"][k] for k in ab["brands"][:2])
+            conflicts.append({
+                "code": "brand_mismatch",
+                "severity": "high",
+                "title": "Khác thương hiệu / hãng sản xuất",
+                "detail": f"A: {lbl_a} ≠ B: {lbl_b}",
+            })
+            penalty = max(penalty, 0.90)
+        elif set_ba and set_bb and (set_ba & set_bb):
+            bk = next(iter(set_ba & set_bb))
+            matches.append(f"Cùng thương hiệu: {aa['brand_labels'][bk]}")
+
         # 0. Accessory / Replacement Part vs Main Product Asymmetry (cross-domain!)
         acc_a, acc_b = aa["accessory_head"], ab["accessory_head"]
         if bool(acc_a) != bool(acc_b):

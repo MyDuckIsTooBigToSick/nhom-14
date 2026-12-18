@@ -309,108 +309,229 @@
         </section>
 
         <!-- VIEW 1B: BATCH CLUSTERING & CSV DEDUPLICATION -->
-        <section class="view-panel" id="view-cluster" aria-label="Gom cụm sản phẩm trùng lặp và ghép CSV hàng loạt">
+        <section class="view-panel" id="view-cluster" aria-label="Gom cụm sản phẩm trùng nhau và so giá rẻ nhất">
           <div class="panel">
             <div class="cluster-toolbar">
-              <div>
-                <h2 class="panel-title">Gom cụm tự động & khử trùng lặp hàng loạt</h2>
-                <p class="panel-meta">Đầu vào là bảng danh sách tin đăng hỗn độn nhiều shop / nhiều sàn — NAM-PM tự gom thành từng cụm sản phẩm thật, xếp giá rẻ nhất và chặn xung đột SKU</p>
+              <div style="flex:1; min-width:300px;">
+                <h2 class="panel-title">Gom nhóm sản phẩm trùng nhau & so giá rẻ nhất</h2>
+                <p class="panel-meta">Đưa nhiều tin từ Shopee, Lazada hoặc Excel vào — AI tự gom shop bán cùng 1 món, xếp giá rẻ nhất lên đầu và chặn ghép nhầm.</p>
               </div>
               <div class="topbar-actions">
-                <a href="/api/cluster/sample-csv" class="btn btn-ghost btn-sm" id="download-sample-csv">Tải file CSV mẫu</a>
-                <button type="button" class="btn btn-secondary btn-sm" id="export-cluster-csv" disabled>Xuất kết quả CSV (Excel)</button>
+                <a href="/api/cluster/sample-csv" class="btn btn-ghost btn-sm" id="download-sample-csv">Tải CSV mẫu</a>
+                <button type="button" class="btn btn-secondary btn-sm" id="export-cluster-csv" disabled>Xuất file Excel (.csv)</button>
               </div>
             </div>
 
-            <div class="pill-row mt-4" id="cluster-mode-pills">
-              <button type="button" class="pill active" data-cmode="benchmark">Mẫu kiểm chứng đa sàn (33 tin có nhiễu)</button>
-              <button type="button" class="pill" data-cmode="upload">Tải file CSV / Excel (.csv, .xlsx)</button>
-              <button type="button" class="pill" data-cmode="clips">Gom cụm hộp thư tiện ích (Shopee / Lazada)</button>
-            </div>
-
-            <!-- Mode 1: Benchmark Controls -->
-            <div class="cluster-controls" id="cluster-ctrl-benchmark">
-              <div class="field" style="width:290px;">
-                <label class="field-label" for="cluster-noise-mode">Mức độ nhiễu dữ liệu</label>
-                <select id="cluster-noise-mode" class="select">
-                  <option value="true">Nhiễu hỗn hợp (Banner, Spam, Thiếu ảnh)</option>
-                  <option value="false">Dữ liệu sạch (chỉ khác góc chụp)</option>
-                </select>
-              </div>
-              <div class="field" style="width:160px;">
-                <label class="field-label" for="cluster-num-prods">Số nhóm gốc</label>
-                <select id="cluster-num-prods" class="select">
-                  <option value="10">10 nhóm (~29 tin)</option>
-                  <option value="12" selected>12 nhóm (~33 tin)</option>
-                  <option value="16">16 nhóm (~41 tin)</option>
-                </select>
-              </div>
-              <button type="button" class="btn btn-primary" id="run-cluster-bench-btn" style="align-self:flex-end;">Chạy gom cụm NAM-PM</button>
-            </div>
-
-            <!-- Mode 2: CSV/Excel Upload Controls -->
-            <div class="cluster-controls hidden" id="cluster-ctrl-upload">
-              <div class="csv-drop" id="csv-dropzone" tabindex="0" role="button" aria-label="Chọn file CSV hoặc Excel để gom cụm hàng loạt">
-                <input type="file" id="csv-file-input" accept=".csv,.xlsx,.xls" class="sr-only">
-                <div>
-                  <div style="font-size:13px; font-weight:500;" id="csv-file-label">Chọn file .csv hoặc .xlsx (tối đa 120 dòng)</div>
-                  <div class="panel-meta">Cột hỗ trợ: title (bắt buộc), image_url, price, source, variants, group_id (tùy chọn)</div>
+            <!-- Collapsible 3-step plain-language guide (Modern Web Guidance <details>) -->
+            <details class="cluster-guide mt-3" id="cluster-how-guide">
+              <summary class="cluster-guide-summary">Gom cụm hoạt động như thế nào? (Xem hướng dẫn nhanh 3 bước)</summary>
+              <div class="cluster-guide-body">
+                <div class="guide-step">
+                  <span class="guide-step-num">Bước 1</span>
+                  <div class="guide-step-title">Chọn nguồn tin đăng muốn gom</div>
+                  <p class="guide-step-desc">Dùng các tin bạn đã bắt từ Shopee/Lazada, hoặc dán nhanh vài dòng tên sản phẩm kèm giá, tải file Excel/CSV, hay chạy thử bộ 33 tin mẫu.</p>
                 </div>
-                <span class="btn btn-secondary btn-sm">Chọn file</span>
+                <div class="guide-step">
+                  <span class="guide-step-num">Bước 2</span>
+                  <div class="guide-step-title">AI gom shop bán cùng 1 món</div>
+                  <p class="guide-step-desc">NAM-PM v2 đọc cả ảnh lẫn chữ (kể cả khi ảnh có banner sale, chữ spam hay thiếu ảnh) để gom các tin cùng mã SKU và chặn ghép nhầm hàng khác loại/dung tích.</p>
+                </div>
+                <div class="guide-step">
+                  <span class="guide-step-num">Bước 3</span>
+                  <div class="guide-step-title">Xem shop rẻ nhất & xuất bảng</div>
+                  <p class="guide-step-desc">Mỗi sản phẩm trùng nhau hiện thành 1 nhóm riêng, xếp shop giá rẻ nhất ở trên cùng kèm số tiền chênh lệch, có thể bấm mở shop hoặc xuất ra file Excel.</p>
+                </div>
               </div>
-              <button type="button" class="btn btn-primary" id="run-cluster-upload-btn" disabled>Gom cụm file đã chọn</button>
+            </details>
+
+            <!-- 3 Clear Source Cards (Accessible Tablist) -->
+            <div class="cluster-source-tabs mt-4" id="cluster-mode-pills" role="tablist" aria-label="Chọn nguồn dữ liệu để gom cụm">
+              <button type="button" class="source-tab" id="cmode-tab-clips" role="tab" aria-selected="true" data-cmode="clips">
+                <div class="source-tab-top">
+                  <span class="source-tab-title">Tin đã bắt từ Shopee / Lazada</span>
+                  <span class="tag mono" id="cmode-clips-badge">0 tin</span>
+                </div>
+                <span class="source-tab-desc">Chọn & gom ngay các sản phẩm bạn đã lưu hoặc quét từ tiện ích trình duyệt</span>
+              </button>
+
+              <button type="button" class="source-tab" id="cmode-tab-quick" role="tab" aria-selected="false" data-cmode="quick">
+                <div class="source-tab-top">
+                  <span class="source-tab-title">Dán nhanh / Excel CSV</span>
+                  <span class="tag">Nhập tay</span>
+                </div>
+                <span class="source-tab-desc">Dán vài dòng tên sản phẩm kèm giá để thử ngay, hoặc tải file .csv / .xlsx</span>
+              </button>
+
+              <button type="button" class="source-tab" id="cmode-tab-benchmark" role="tab" aria-selected="false" data-cmode="benchmark">
+                <div class="source-tab-top">
+                  <span class="source-tab-title">Chạy thử bộ mẫu đa sàn</span>
+                  <span class="tag mono">33 tin mẫu</span>
+                </div>
+                <span class="source-tab-desc">Dùng dữ liệu có sẵn nhiễu ảnh & spam chữ để xem kết quả và đối chứng</span>
+              </button>
             </div>
 
-            <!-- Mode 3: Clips Controls -->
-            <div class="cluster-controls hidden" id="cluster-ctrl-clips">
-              <p class="panel-meta" style="flex:1;">Chạy thuật toán gom cụm 3 tầng trên toàn bộ các sản phẩm bạn đã bắt hoặc nạp từ trang tìm kiếm Shopee, Lazada, Tiki.</p>
-              <button type="button" class="btn btn-primary" id="run-cluster-clips-btn">Gom cụm hộp thư tiện ích</button>
+            <!-- Panel 1: Clips Picker & Live Preview -->
+            <div class="cluster-source-panel" id="cluster-ctrl-clips" role="tabpanel" aria-labelledby="cmode-tab-clips">
+              <div class="clips-picker-bar">
+                <div>
+                  <div class="clips-picker-title" id="cl-clips-selection-summary">Đang chọn 0 / 0 sản phẩm từ trình duyệt</div>
+                  <div class="panel-meta">Mẹo: Mở trang tìm kiếm Shopee/Lazada (VD gõ "son dưỡng mediheal"), bấm icon NAM-PM Clipper → chọn "Gom cụm & so giá shop trang này" để nạp 20–40 shop trong 1 chạm.</div>
+                </div>
+                <div class="clips-picker-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="cl-select-all-clips">Chọn tất cả</button>
+                  <button type="button" class="btn btn-ghost btn-sm" id="cl-clear-all-clips">Bỏ chọn</button>
+                  <button type="button" class="btn btn-primary" id="run-cluster-clips-btn">Gom cụm các tin đã chọn</button>
+                </div>
+              </div>
+              <div class="clips-picker-grid" id="cl-clips-picker-grid"></div>
+              <div class="clips-picker-empty hidden" id="cl-clips-picker-empty">
+                <p>Chưa có sản phẩm nào trong hộp thư tiện ích. Bạn có thể chuyển sang tab <strong>Dán nhanh hoặc tải Excel / CSV</strong> hoặc <strong>Chạy thử bộ mẫu đa sàn</strong> để trải nghiệm ngay.</p>
+              </div>
+            </div>
+
+            <!-- Panel 2: Quick Paste Text OR CSV/Excel Upload -->
+            <div class="cluster-source-panel hidden" id="cluster-ctrl-quick" role="tabpanel" aria-labelledby="cmode-tab-quick">
+              <div class="quick-split">
+                <div class="quick-box">
+                  <div class="quick-box-head">
+                    <div>
+                      <div class="clips-picker-title">Cách 1 · Dán danh sách sản phẩm nhanh</div>
+                      <div class="panel-meta">Mỗi dòng 1 tin theo mẫu: Tên sản phẩm | Giá | Sàn (Giá & Sàn không bắt buộc)</div>
+                    </div>
+                    <button type="button" class="btn btn-ghost btn-sm" id="fill-quick-sample-btn">Điền & chạy thử 8 tin mẫu</button>
+                  </div>
+                  <textarea id="cluster-quick-input" class="textarea quick-textarea" placeholder="VD:&#10;Son dưỡng môi Mediheal Pantenolips 10ml | 75.000đ | Shopee&#10;[FREESHIP] Son Dưỡng Môi MEDIHEAL Pantenolips Chính Hãng 10ml | 69.000đ | Lazada&#10;Tẩy Tế Bào Chết Môi Mediheal Pantenolips Scrub 10ml | 79.000đ | Shopee"></textarea>
+                  <div class="quick-box-foot">
+                    <span class="panel-meta mono" id="cluster-quick-count">0 dòng hợp lệ</span>
+                    <button type="button" class="btn btn-primary" id="run-cluster-quick-btn" disabled>Gom cụm danh sách này</button>
+                  </div>
+                </div>
+
+                <div class="quick-box">
+                  <div class="quick-box-head">
+                    <div>
+                      <div class="clips-picker-title">Cách 2 · Tải file bảng tính (.csv, .xlsx)</div>
+                      <div class="panel-meta">Phù hợp khi bạn đã có bảng sản phẩm xuất từ sàn hoặc file Excel (tối đa 120 dòng)</div>
+                    </div>
+                  </div>
+                  <div class="csv-drop" id="csv-dropzone" tabindex="0" role="button" aria-label="Chọn file CSV hoặc Excel để gom cụm hàng loạt">
+                    <input type="file" id="csv-file-input" accept=".csv,.xlsx,.xls" class="sr-only">
+                    <div>
+                      <div style="font-size:13px; font-weight:500;" id="csv-file-label">Kéo thả hoặc nhấn chọn file .csv / .xlsx</div>
+                      <div class="panel-meta mt-1">Cột hỗ trợ: title (bắt buộc), price, source, image_url, variants, group_id</div>
+                    </div>
+                    <span class="btn btn-secondary btn-sm">Chọn file</span>
+                  </div>
+                  <div class="quick-box-foot">
+                    <a href="/api/cluster/sample-csv" class="panel-meta" style="text-decoration:underline;">Tải file CSV mẫu để xem cấu trúc cột</a>
+                    <button type="button" class="btn btn-primary" id="run-cluster-upload-btn" disabled>Gom cụm file đã chọn</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 3: Benchmark Controls -->
+            <div class="cluster-source-panel hidden" id="cluster-ctrl-benchmark" role="tabpanel" aria-labelledby="cmode-tab-benchmark">
+              <div class="cluster-bench-controls">
+                <div class="field" style="min-width:260px; flex:1;">
+                  <label class="field-label" for="cluster-noise-mode">Điều kiện dữ liệu thử nghiệm</label>
+                  <select id="cluster-noise-mode" class="select">
+                    <option value="true">Có nhiễu giống sàn thật (Banner sale, Spam tiêu đề, Thiếu ảnh)</option>
+                    <option value="false">Dữ liệu sạch (chỉ khác góc chụp và cách viết)</option>
+                  </select>
+                </div>
+                <div class="field" style="width:200px;">
+                  <label class="field-label" for="cluster-num-prods">Quy mô bộ mẫu</label>
+                  <select id="cluster-num-prods" class="select">
+                    <option value="10">10 sản phẩm gốc (~29 tin)</option>
+                    <option value="12" selected>12 sản phẩm gốc (~33 tin)</option>
+                    <option value="16">16 sản phẩm gốc (~41 tin)</option>
+                  </select>
+                </div>
+                <button type="button" class="btn btn-primary" id="run-cluster-bench-btn" style="align-self:flex-end;">Chạy thử gom cụm ngay</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Active Loading State -->
+          <div class="cluster-loading hidden mt-4" id="cluster-loading" role="status" aria-live="polite">
+            <span class="loading-spinner" aria-hidden="true"></span>
+            <div>
+              <div class="clips-picker-title" id="cluster-loading-title">Đang phân tích và gom cụm sản phẩm...</div>
+              <div class="panel-meta" id="cluster-loading-sub">Hệ thống đang trích xuất đặc trưng ảnh, đọc tiêu đề qua Cross-Encoder và kiểm tra xung đột mã SKU trên GPU.</div>
             </div>
           </div>
 
           <!-- Results Container -->
           <div id="cluster-results" class="hidden">
-            <!-- Summary KPIs -->
-            <div class="cluster-kpi-grid mt-4">
-              <div class="metric-tile"><span class="metric-k">Tổng tin đăng vào</span><span class="metric-v" id="cl-kpi-items">--</span></div>
-              <div class="metric-tile"><span class="metric-k">Nhóm trùng (≥2 shop)</span><span class="metric-v" id="cl-kpi-dups">--</span></div>
-              <div class="metric-tile"><span class="metric-k">Sản phẩm đơn lẻ</span><span class="metric-v" id="cl-kpi-singles">--</span></div>
-              <div class="metric-tile"><span class="metric-k">Xung đột SKU đã chặn</span><span class="metric-v" id="cl-kpi-blocked">--</span></div>
-              <div class="metric-tile"><span class="metric-k">Thời gian xử lý GPU</span><span class="metric-v" id="cl-kpi-time">--</span></div>
+            <!-- Plain-Language Takeaway Banner -->
+            <div class="cluster-verdict-banner mt-4" id="cl-verdict-banner">
+              <div class="cluster-verdict-text" id="cl-verdict-text"></div>
+              <span class="tag mono" id="cl-kpi-time">-- ms</span>
             </div>
 
-            <!-- Ground-Truth Metrics: NAM-PM vs Naive Fusion (shown when group_id / benchmark GT exists) -->
-            <div class="cluster-bench-grid mt-4 hidden" id="cluster-metrics-box">
-              <div class="verdict-box highlight">
-                <div class="panel-header" style="margin-bottom:0">
-                  <h3 class="panel-title">Chất lượng gom cụm · NAM-PM (QCA-Gate + Tầng 3)</h3>
-                  <span class="tag tag-ok" id="cl-nam-count-tag">--</span>
+            <!-- 4 Plain-Language KPIs -->
+            <div class="cluster-kpi-grid mt-3">
+              <div class="metric-tile"><span class="metric-k">Tổng tin đầu vào</span><span class="metric-v" id="cl-kpi-items">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Nhóm bán cùng sản phẩm</span><span class="metric-v" id="cl-kpi-dups">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Sản phẩm đứng riêng lẻ</span><span class="metric-v" id="cl-kpi-singles">--</span></div>
+              <div class="metric-tile"><span class="metric-k">Đã chặn ghép nhầm cùng hãng</span><span class="metric-v" id="cl-kpi-blocked">--</span></div>
+            </div>
+
+            <!-- Collapsible Scientific Benchmark (only shown when ground-truth exists) -->
+            <details class="tech-disclosure mt-4 hidden" id="cluster-metrics-box">
+              <summary class="tech-disclosure-summary">
+                <span id="cl-metrics-summary-text">Xem đối chứng khoa học · NAM-PM vs Naive Fusion</span>
+              </summary>
+              <div class="cluster-bench-grid mt-3">
+                <div class="verdict-box highlight">
+                  <div class="panel-header" style="margin-bottom:0">
+                    <h3 class="panel-title">NAM-PM v2 (QCA-Gate + Kiểm định SKU)</h3>
+                    <span class="tag tag-ok" id="cl-nam-count-tag">--</span>
+                  </div>
+                  <div class="metric-strip">
+                    <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-nam-f1">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-nam-ari">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-nam-p">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-nam-r">--</span></div>
+                  </div>
                 </div>
-                <div class="metric-strip">
-                  <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-nam-f1">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-nam-ari">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-nam-p">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-nam-r">--</span></div>
+                <div class="verdict-box">
+                  <div class="panel-header" style="margin-bottom:0">
+                    <h3 class="panel-title">Đối chứng · Naive Fusion (Không cổng, không Tầng 3)</h3>
+                    <span class="tag" id="cl-naive-count-tag">--</span>
+                  </div>
+                  <div class="metric-strip">
+                    <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-naive-f1">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-naive-ari">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-naive-p">--</span></div>
+                    <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-naive-r">--</span></div>
+                  </div>
                 </div>
               </div>
-              <div class="verdict-box">
-                <div class="panel-header" style="margin-bottom:0">
-                  <h3 class="panel-title">Đối chứng · Naive Fusion (Không cổng, không Tầng 3)</h3>
-                  <span class="tag" id="cl-naive-count-tag">--</span>
-                </div>
-                <div class="metric-strip">
-                  <div class="metric-tile"><span class="metric-k">Pairwise F1</span><span class="metric-v" id="cl-naive-f1">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">ARI</span><span class="metric-v" id="cl-naive-ari">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">Precision</span><span class="metric-v" id="cl-naive-p">--</span></div>
-                  <div class="metric-tile"><span class="metric-k">Recall</span><span class="metric-v" id="cl-naive-r">--</span></div>
-                </div>
+            </details>
+
+            <!-- Result Filter Bar & Quick Search -->
+            <div class="cluster-filter-bar mt-5">
+              <div class="result-filter-tabs" id="cl-result-tabs" role="tablist" aria-label="Lọc kết quả gom cụm">
+                <button type="button" class="pill active" role="tab" aria-selected="true" data-rfilter="all" id="cl-rf-all">Tất cả</button>
+                <button type="button" class="pill" role="tab" aria-selected="false" data-rfilter="dups" id="cl-rf-dups">Nhóm cùng SP (0)</button>
+                <button type="button" class="pill" role="tab" aria-selected="false" data-rfilter="blocked" id="cl-rf-blocked">Chặn ghép nhầm (0)</button>
+                <button type="button" class="pill" role="tab" aria-selected="false" data-rfilter="singles" id="cl-rf-singles">SP riêng lẻ (0)</button>
+              </div>
+              <div class="search-wrap" style="width:260px;">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                  <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+                </svg>
+                <input type="search" id="cl-result-search" class="input" placeholder="Lọc theo tên sản phẩm, sàn..." aria-label="Lọc kết quả gom cụm">
               </div>
             </div>
 
             <!-- Duplicate Clusters (Price Comparison Groups) -->
-            <div class="mt-5">
+            <div class="mt-4" id="cl-dup-section">
               <div class="panel-header">
-                <h3 class="panel-title">Danh sách cụm sản phẩm trùng nhau (xếp từ giá rẻ nhất)</h3>
+                <h3 class="panel-title">Các nhóm bán cùng 1 sản phẩm (xếp từ shop rẻ nhất)</h3>
                 <span class="panel-meta" id="cl-dup-caption"></span>
               </div>
               <div class="cluster-list" id="cl-dup-list"></div>
@@ -419,8 +540,8 @@
             <!-- Blocked Sibling-SKU Conflicts -->
             <div class="panel mt-5 hidden" id="cl-blocked-panel">
               <div class="panel-header">
-                <h3 class="panel-title">Các cặp dễ nhầm cùng hãng đã bị Tầng 3 chặn ghép nhầm</h3>
-                <span class="panel-meta">Giống bao bì hoặc thương hiệu nhưng xung đột mã model / công dụng / dung tích</span>
+                <h3 class="panel-title">Các cặp giống nhau nhưng KHÁC sản phẩm (AI đã tách riêng)</h3>
+                <span class="panel-meta">Cùng thương hiệu hoặc bao bì tương tự nhưng khác mã model, công dụng hay dung tích</span>
               </div>
               <div id="cl-blocked-list"></div>
             </div>
@@ -428,7 +549,7 @@
             <!-- Singletons -->
             <div class="mt-5 hidden" id="cl-single-section">
               <div class="panel-header">
-                <h3 class="panel-title">Sản phẩm đơn lẻ (chỉ có 1 shop đăng)</h3>
+                <h3 class="panel-title">Sản phẩm đứng riêng lẻ (chỉ có 1 tin đăng)</h3>
                 <span class="panel-meta" id="cl-single-caption"></span>
               </div>
               <div class="singleton-grid" id="cl-single-grid"></div>
@@ -436,8 +557,8 @@
           </div>
 
           <div class="empty-box mt-4" id="cluster-empty">
-            <p class="empty-title">Chưa chạy gom cụm</p>
-            <p class="empty-desc">Bấm Chạy gom cụm NAM-PM trên mẫu kiểm chứng đa sàn (có sẵn nhiễu banner, spam, thiếu ảnh) hoặc tải file CSV/Excel của bạn để gom nhóm tự động.</p>
+            <p class="empty-title">Sẵn sàng gom cụm sản phẩm</p>
+            <p class="empty-desc" id="cluster-empty-desc">Chọn một trong 3 nguồn dữ liệu ở trên rồi bấm nút chạy để AI tự gom các shop bán cùng 1 món và xếp giá rẻ nhất lên đầu.</p>
           </div>
         </section>
 

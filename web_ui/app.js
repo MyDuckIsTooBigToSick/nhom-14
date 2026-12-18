@@ -7,8 +7,8 @@
       subtitle: 'Đưa vào 1 sản phẩm để truy xuất tầng 1 bằng CLIP và xếp hạng tầng 2 qua cổng QCA-Gate',
     },
     cluster: {
-      title: 'Gom cụm & ghép CSV hàng loạt',
-      subtitle: 'Tự động gom các tin đăng trùng sản phẩm từ danh sách hỗn độn nhiều shop, xếp giá rẻ nhất và đo F1 / ARI',
+      title: 'Gom cụm & so giá sản phẩm',
+      subtitle: 'Tự động gom các shop bán cùng 1 sản phẩm, xếp giá rẻ nhất lên đầu và chặn ghép nhầm hàng khác loại',
     },
     compare: {
       title: 'So sánh cặp 1-vs-1',
@@ -54,10 +54,16 @@
       busy: false,
     },
     cluster: {
-      mode: 'benchmark',
+      mode: 'clips',
       csvFile: null,
+      selectedClipIds: new Set(),
+      knownClipIds: new Set(),
       hasResult: false,
+      lastData: null,
+      resultFilter: 'all',
+      resultQuery: '',
       busy: false,
+      reqSeq: 0,
     },
   };
 
@@ -123,7 +129,7 @@
   }
 
   /* ======================== NAVIGATION ======================== */
-  function switchView(name) {
+  function switchView(name, opts = {}) {
     if (!VIEW_META[name]) return;
     state.view = name;
     document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
@@ -143,8 +149,17 @@
       fetchClips();
     } else if (name === 'learning') {
       fetchLearningDashboard();
-    } else if (name === 'cluster' && !state.cluster.hasResult && !state.cluster.busy) {
-      runClusterBenchmark();
+    } else if (name === 'cluster') {
+      renderClusterClipsPicker();
+      if (opts.autoRun !== false && !state.cluster.hasResult && !state.cluster.busy) {
+        if (state.clips.length >= 2) {
+          switchClusterMode('clips');
+          runClusterClips();
+        } else {
+          switchClusterMode('benchmark');
+          runClusterBenchmark();
+        }
+      }
     }
   }
 
@@ -201,7 +216,23 @@
       state.clips = data.clips || [];
       state.activePair = data.active_pair || { A: null, B: null };
       $('nav-clips-count').textContent = String(state.clips.length);
+      const badge = $('cmode-clips-badge');
+      if (badge) badge.textContent = `${state.clips.length} tin`;
+
+      // Auto-select newly captured clips while keeping existing user toggles intact
+      const validIds = new Set(state.clips.map((c) => c.id));
+      for (const oldId of Array.from(state.cluster.selectedClipIds)) {
+        if (!validIds.has(oldId)) state.cluster.selectedClipIds.delete(oldId);
+      }
+      for (const c of state.clips) {
+        if (!state.cluster.knownClipIds.has(c.id)) {
+          state.cluster.knownClipIds.add(c.id);
+          state.cluster.selectedClipIds.add(c.id);
+        }
+      }
+
       renderClipsList();
+      renderClusterClipsPicker();
     } catch {
       // ignore transient error
     }
@@ -960,98 +991,354 @@
   }
 
   /* ======================== VIEW: BATCH CLUSTERING & CSV ======================== */
+  const QUICK_SAMPLE_LINES = [
+    'Son dưỡng môi Mediheal Pantenolips Healbalm 10ml | 75.000đ | Shopee',
+    '[FREESHIP] Son Dưỡng Môi MEDIHEAL Pantenolips Healbalm Chính Hãng 10ml | 68.000đ | Lazada',
+    'Mediheal Son dưỡng môi Pantenolips giảm thâm 10ml | 72.000đ | Shopee',
+    'Tẩy Tế Bào Chết Môi Mediheal Pantenolips Scrub 10ml | 79.000đ | Shopee',
+    'Túi Chống Sốc Bảo Vệ Laptop Lót Đệm 13 14 15.6 inch | 58.000đ | Shopee',
+    '[Giá sốc] Túi chống sốc laptop có lớp lót đệm chống va đập 13-14-15.6 inch | 52.000đ | Lazada',
+    'Bếp hồng ngoại cơ Sunhouse SHD6011 2000W kèm vỉ nướng | 645.000đ | Lazada',
+    '[Chính hãng] Bếp hồng ngoại Sunhouse SHD6011 công suất 2000W không kén nồi | 599.000đ | Shopee',
+  ].join('\n');
+
   function switchClusterMode(mode) {
-    state.cluster.mode = mode;
-    document.querySelectorAll('#cluster-mode-pills .pill').forEach((b) => {
-      b.classList.toggle('active', b.dataset.cmode === mode);
+    const normalized = mode === 'upload' ? 'quick' : mode;
+    state.cluster.mode = normalized;
+    document.querySelectorAll('#cluster-mode-pills [data-cmode]').forEach((b) => {
+      const active = b.dataset.cmode === normalized;
+      b.setAttribute('aria-selected', String(active));
     });
-    $('cluster-ctrl-benchmark').classList.toggle('hidden', mode !== 'benchmark');
-    $('cluster-ctrl-upload').classList.toggle('hidden', mode !== 'upload');
-    $('cluster-ctrl-clips').classList.toggle('hidden', mode !== 'clips');
+    $('cluster-ctrl-clips').classList.toggle('hidden', normalized !== 'clips');
+    $('cluster-ctrl-quick').classList.toggle('hidden', normalized !== 'quick');
+    $('cluster-ctrl-benchmark').classList.toggle('hidden', normalized !== 'benchmark');
+
+    if (normalized === 'clips') {
+      renderClusterClipsPicker();
+    }
+  }
+
+  function setClusterLoading(isLoading, title = '', sub = '') {
+    const box = $('cluster-loading');
+    const results = $('cluster-results');
+    const empty = $('cluster-empty');
+    if (isLoading) {
+      if (title) $('cluster-loading-title').textContent = title;
+      if (sub) $('cluster-loading-sub').textContent = sub;
+      box.classList.remove('hidden');
+      empty.classList.add('hidden');
+      results.style.opacity = '0.45';
+      results.style.pointerEvents = 'none';
+    } else {
+      box.classList.add('hidden');
+      results.style.opacity = '';
+      results.style.pointerEvents = '';
+    }
+  }
+
+  function renderClusterClipsPicker() {
+    const grid = $('cl-clips-picker-grid');
+    const emptyEl = $('cl-clips-picker-empty');
+    const summaryEl = $('cl-clips-selection-summary');
+    const runBtn = $('run-cluster-clips-btn');
+    const badge = $('cmode-clips-badge');
+    if (!grid) return;
+
+    const total = state.clips.length;
+    const selectedCount = state.clips.filter((c) => state.cluster.selectedClipIds.has(c.id)).length;
+    if (badge) badge.textContent = `${total} tin`;
+    if (summaryEl) {
+      summaryEl.textContent = total
+        ? `Đang chọn ${selectedCount} / ${total} sản phẩm đã bắt từ trình duyệt`
+        : 'Chưa có sản phẩm nào trong hộp thư tiện ích';
+    }
+    if (runBtn) {
+      runBtn.disabled = state.cluster.busy || selectedCount < 2;
+      runBtn.textContent = selectedCount >= 2
+        ? `Gom cụm ngay (${selectedCount} tin)`
+        : 'Cần chọn ít nhất 2 tin';
+    }
+
+    if (!total) {
+      grid.classList.add('hidden');
+      emptyEl.classList.remove('hidden');
+      return;
+    }
+
+    grid.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+    grid.innerHTML = state.clips
+      .map((c) => {
+        const checked = state.cluster.selectedClipIds.has(c.id);
+        return `
+        <label class="clip-pick-card${checked ? ' is-selected' : ''}">
+          <input type="checkbox" data-pick-clip="${esc(c.id)}"${checked ? ' checked' : ''}>
+          <img class="clip-pick-thumb" src="${esc(c.image_url)}" alt="" loading="lazy">
+          <div style="min-width:0;">
+            <div class="clip-pick-title">${esc(c.title)}</div>
+            <div class="clip-pick-meta">
+              <span>${esc(c.source || 'Trình duyệt')}</span>
+              ${c.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(c.price)}</span>` : ''}
+            </div>
+          </div>
+        </label>`;
+      })
+      .join('');
+  }
+
+  function parseQuickTextItems() {
+    const raw = ($('cluster-quick-input')?.value || '').trim();
+    if (!raw) return [];
+    const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const items = [];
+    for (const line of lines) {
+      const parts = line.split(/\s*\|\s*|\t+/).map((p) => p.trim()).filter(Boolean);
+      const title = parts[0] || '';
+      if (!title) continue;
+      let price = '';
+      let source = 'Nhập tay';
+      if (parts.length === 2) {
+        if (/\d{3,}|[₫đk]/i.test(parts[1])) {
+          price = parts[1];
+        } else {
+          source = parts[1];
+        }
+      } else if (parts.length >= 3) {
+        price = parts[1];
+        source = parts[2];
+      }
+      items.push({ title, price, source });
+    }
+    return items;
+  }
+
+  function updateQuickTextCounter() {
+    const items = parseQuickTextItems();
+    const el = $('cluster-quick-count');
+    const btn = $('run-cluster-quick-btn');
+    if (el) el.textContent = `${items.length} dòng hợp lệ${items.length === 1 ? ' (cần tối thiểu 2 dòng)' : ''}`;
+    if (btn) btn.disabled = state.cluster.busy || items.length < 2;
   }
 
   async function runClusterBenchmark() {
-    if (state.cluster.busy) return;
+    const mySeq = ++state.cluster.reqSeq;
     state.cluster.busy = true;
     const btn = $('run-cluster-bench-btn');
     btn.disabled = true;
-    btn.textContent = 'Đang gom cụm trên GPU...';
+    btn.textContent = 'Đang gom cụm...';
+    const nProds = $('cluster-num-prods').value;
+    setClusterLoading(
+      true,
+      `Đang gom cụm bộ mẫu đa sàn (${nProds} sản phẩm gốc)...`,
+      'AI đang mã hóa ảnh, chấm chéo tiêu đề bằng Cross-Encoder và đo đối chứng NAM-PM vs Naive Fusion trên GPU.'
+    );
     try {
       const fd = new FormData();
-      fd.append('num_products', $('cluster-num-prods').value);
+      fd.append('num_products', nProds);
       fd.append('noisy_mode', $('cluster-noise-mode').value);
       fd.append('seed', '42');
       const res = await fetch('/api/cluster/benchmark', { method: 'POST', body: fd });
       const data = await parseJsonSafe(res);
-      renderClusterResult(data);
+      if (mySeq !== state.cluster.reqSeq) return;
+      renderClusterResult(data, 'bộ mẫu đa sàn');
     } catch (err) {
-      showToast(err.message || 'Lỗi khi chạy gom cụm');
+      if (mySeq === state.cluster.reqSeq) {
+        showToast(err.message || 'Lỗi khi chạy gom cụm mẫu');
+      }
     } finally {
-      state.cluster.busy = false;
-      btn.disabled = false;
-      btn.textContent = 'Chạy gom cụm NAM-PM';
+      if (mySeq === state.cluster.reqSeq) {
+        state.cluster.busy = false;
+        setClusterLoading(false);
+        btn.disabled = false;
+        btn.textContent = 'Chạy thử gom cụm ngay';
+        renderClusterClipsPicker();
+        updateQuickTextCounter();
+      }
     }
   }
 
   async function runClusterClips() {
-    if (state.cluster.busy) return;
+    const selectedIds = state.clips
+      .filter((c) => state.cluster.selectedClipIds.has(c.id))
+      .map((c) => c.id);
+    if (selectedIds.length < 2) {
+      showToast('Hãy chọn ít nhất 2 sản phẩm để hệ thống so sánh và gom cụm.');
+      return;
+    }
+
+    const mySeq = ++state.cluster.reqSeq;
     state.cluster.busy = true;
     const btn = $('run-cluster-clips-btn');
     btn.disabled = true;
-    btn.textContent = 'Đang gom cụm hộp thư...';
+    btn.textContent = 'Đang gom cụm...';
+    setClusterLoading(
+      true,
+      `Đang gom cụm ${selectedIds.length} tin bạn đã bắt từ Shopee / Lazada...`,
+      'AI đang so khớp ảnh + tiêu đề, xếp shop rẻ nhất lên đầu và kiểm tra chặn ghép nhầm khác loại.'
+    );
     try {
-      const res = await fetch('/api/cluster/clips', { method: 'POST' });
+      const fd = new FormData();
+      fd.append('clip_ids', selectedIds.join(','));
+      const res = await fetch('/api/cluster/clips', { method: 'POST', body: fd });
       const data = await parseJsonSafe(res);
-      renderClusterResult(data);
+      if (mySeq !== state.cluster.reqSeq) return;
+      renderClusterResult(data, `${selectedIds.length} tin đã bắt từ trình duyệt`);
     } catch (err) {
-      showToast(err.message || 'Hộp thư tiện ích chưa đủ sản phẩm');
+      if (mySeq === state.cluster.reqSeq) {
+        showToast(err.message || 'Hộp thư tiện ích chưa đủ sản phẩm');
+      }
     } finally {
-      state.cluster.busy = false;
-      btn.disabled = false;
-      btn.textContent = 'Gom cụm hộp thư tiện ích';
+      if (mySeq === state.cluster.reqSeq) {
+        state.cluster.busy = false;
+        setClusterLoading(false);
+        renderClusterClipsPicker();
+        updateQuickTextCounter();
+      }
+    }
+  }
+
+  async function runClusterQuick() {
+    const items = parseQuickTextItems();
+    if (items.length < 2) {
+      showToast('Cần nhập ít nhất 2 dòng sản phẩm để gom cụm.');
+      return;
+    }
+
+    const mySeq = ++state.cluster.reqSeq;
+    state.cluster.busy = true;
+    const btn = $('run-cluster-quick-btn');
+    btn.disabled = true;
+    btn.textContent = 'Đang gom cụm...';
+    setClusterLoading(
+      true,
+      `Đang phân tích và gom cụm ${items.length} sản phẩm bạn vừa dán...`,
+      'Không có ảnh nên cổng QCA-Gate tự dồn trọng số sang văn bản + Cross-Encoder và kiểm định thuộc tính SKU.'
+    );
+    try {
+      const res = await fetch('/api/cluster/text', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      });
+      const data = await parseJsonSafe(res);
+      if (mySeq !== state.cluster.reqSeq) return;
+      renderClusterResult(data, `${items.length} tin bạn vừa dán`);
+    } catch (err) {
+      if (mySeq === state.cluster.reqSeq) {
+        showToast(err.message || 'Không thể gom cụm danh sách vừa nhập');
+      }
+    } finally {
+      if (mySeq === state.cluster.reqSeq) {
+        state.cluster.busy = false;
+        setClusterLoading(false);
+        btn.textContent = 'Gom cụm danh sách này';
+        updateQuickTextCounter();
+        renderClusterClipsPicker();
+      }
     }
   }
 
   async function runClusterUpload() {
-    if (state.cluster.busy || !state.cluster.csvFile) return;
+    if (!state.cluster.csvFile) return;
+    const mySeq = ++state.cluster.reqSeq;
     state.cluster.busy = true;
     const btn = $('run-cluster-upload-btn');
     btn.disabled = true;
     btn.textContent = 'Đang xử lý file...';
+    setClusterLoading(
+      true,
+      `Đang đọc và gom cụm file ${state.cluster.csvFile.name}...`,
+      'AI đang tải ảnh (nếu có), chấm độ giống bằng NAM-PM v2 và xếp hạng giá rẻ nhất trong từng nhóm.'
+    );
     try {
       const fd = new FormData();
       fd.append('file', state.cluster.csvFile, state.cluster.csvFile.name);
       const res = await fetch('/api/cluster/upload', { method: 'POST', body: fd });
       const data = await parseJsonSafe(res);
-      renderClusterResult(data);
+      if (mySeq !== state.cluster.reqSeq) return;
+      renderClusterResult(data, `file ${state.cluster.csvFile.name}`);
       showToast(`Đã gom cụm ${data.summary.total_items} dòng từ ${state.cluster.csvFile.name}`);
     } catch (err) {
-      showToast(err.message || 'Không thể đọc file tải lên');
+      if (mySeq === state.cluster.reqSeq) {
+        showToast(err.message || 'Không thể đọc file tải lên');
+      }
     } finally {
-      state.cluster.busy = false;
-      btn.disabled = false;
-      btn.textContent = 'Gom cụm file đã chọn';
+      if (mySeq === state.cluster.reqSeq) {
+        state.cluster.busy = false;
+        setClusterLoading(false);
+        btn.disabled = !state.cluster.csvFile;
+        btn.textContent = 'Gom cụm file đã chọn';
+        renderClusterClipsPicker();
+        updateQuickTextCounter();
+      }
     }
   }
 
-  function renderClusterResult(data) {
+  function renderClusterResult(data, sourceLabel = '') {
     state.cluster.hasResult = true;
+    state.cluster.lastData = data;
+    state.cluster.resultFilter = 'all';
+    state.cluster.resultQuery = '';
+    if ($('cl-result-search')) $('cl-result-search').value = '';
+    document.querySelectorAll('#cl-result-tabs [data-rfilter]').forEach((b) => {
+      const active = b.dataset.rfilter === 'all';
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', String(active));
+    });
+
     $('cluster-empty').classList.add('hidden');
     $('cluster-results').classList.remove('hidden');
     $('export-cluster-csv').disabled = false;
 
     const s = data.summary;
-    $('cl-kpi-items').textContent = String(s.total_items);
-    $('cl-kpi-dups').textContent = `${s.duplicate_clusters} cụm (${s.duplicate_items} tin)`;
-    $('cl-kpi-singles').textContent = String(s.singleton_count);
-    $('cl-kpi-blocked').textContent = String(s.blocked_conflicts_count);
-    $('cl-kpi-time').textContent = `${s.total_ms} ms`;
+    const clusters = data.clusters || [];
+    const blocked = data.blocked_conflicts || [];
+    const singles = data.singletons || [];
 
-    // Ground-truth metrics box (NAM-PM vs Naive Fusion)
+    $('cl-kpi-items').textContent = `${s.total_items} tin`;
+    $('cl-kpi-dups').textContent = `${s.duplicate_clusters} nhóm (${s.duplicate_items} tin)`;
+    $('cl-kpi-singles').textContent = `${s.singleton_count} tin`;
+    $('cl-kpi-blocked').textContent = `${s.blocked_conflicts_count} cặp`;
+    $('cl-kpi-time').textContent = `Xử lý ${s.total_ms} ms`;
+
+    // Plain-language verdict banner
+    const verdictEl = $('cl-verdict-text');
+    const blockedTotal = Number(s.blocked_conflicts_count || blocked.length || 0);
+    const srcText = sourceLabel
+      ? (sourceLabel.includes('tin') ? `Từ ${esc(sourceLabel)}` : `Từ ${esc(sourceLabel)} (${s.total_items} tin)`)
+      : `Từ ${s.total_items} tin đăng`;
+    if (clusters.length > 0) {
+      const topCluster = clusters[0];
+      const priceHint = topCluster.min_price
+        ? (topCluster.price_spread
+          ? ` — nhóm lớn nhất có giá từ <strong>${esc(topCluster.min_price)}</strong> (tiết kiệm ${esc(topCluster.price_spread)})`
+          : ` — giá tốt nhất từ <strong>${esc(topCluster.min_price)}</strong>`)
+        : '';
+      const blockHint = blockedTotal > 0
+        ? ` và <strong>chặn ${blockedTotal} cặp dễ nhầm cùng hãng</strong>`
+        : '';
+      verdictEl.innerHTML = `${srcText}, AI gom được <strong>${clusters.length} nhóm bán cùng sản phẩm</strong> (${s.duplicate_items} tin trùng)${priceHint}, giữ riêng <strong>${singles.length} sản phẩm độc lập</strong>${blockHint}.`;
+    } else {
+      const blockHint = blockedTotal > 0
+        ? ` (đã chủ động <strong>tách ${blockedTotal} cặp cùng hãng nhưng khác loại</strong> để không ghép nhầm)`
+        : '';
+      verdictEl.innerHTML = `${srcText}, cả <strong>${singles.length} tin đều là các sản phẩm khác nhau</strong> nên chưa có nhóm nào trùng${blockHint}. Để thấy AI gom nhiều shop cùng bán 1 món, hãy thử bấm <strong>Điền & chạy thử 8 tin mẫu</strong> hoặc quét 1 trang tìm kiếm Shopee/Lazada.`;
+    }
+
+    // Update filter tab badges
+    $('cl-rf-all').textContent = `Tất cả (${s.total_items})`;
+    $('cl-rf-dups').textContent = `Nhóm cùng SP (${clusters.length})`;
+    $('cl-rf-blocked').textContent = `Chặn ghép nhầm (${blockedTotal})`;
+    $('cl-rf-singles').textContent = `SP riêng lẻ (${singles.length})`;
+
+    // Collapsible Ground-Truth Scientific Evaluation (NAM-PM vs Naive Fusion)
     const mBox = $('cluster-metrics-box');
     if (data.metrics) {
       mBox.classList.remove('hidden');
+      mBox.open = false;
       const m = data.metrics;
+      $('cl-metrics-summary-text').textContent =
+        `Xem đối chứng khoa học · NAM-PM đạt F1 ${pct(m.nampm.pairwise_f1)} vs Naive Fusion ${pct(m.naive.pairwise_f1)} (ARI ${m.nampm.ari.toFixed(3)})`;
       $('cl-nam-count-tag').textContent = `${m.nampm_clusters} cụm / gốc ${m.gt_clusters}`;
       $('cl-nam-f1').textContent = pct(m.nampm.pairwise_f1);
       $('cl-nam-ari').textContent = m.nampm.ari.toFixed(3);
@@ -1067,107 +1354,148 @@
       mBox.classList.add('hidden');
     }
 
-    // Duplicate clusters
+    renderFilteredClusterSections();
+  }
+
+  function renderFilteredClusterSections() {
+    const data = state.cluster.lastData;
+    if (!data) return;
+
+    const f = state.cluster.resultFilter;
+    const q = (state.cluster.resultQuery || '').trim().toLowerCase();
+
+    const matchesText = (txt) => !q || String(txt || '').toLowerCase().includes(q);
+
+    // 1. Duplicate clusters
+    const rawClusters = data.clusters || [];
+    const clusters = q
+      ? rawClusters.filter((c) => matchesText(c.canonical_title) || (c.items || []).some((m) => matchesText(m.title) || matchesText(m.source)))
+      : rawClusters;
+    const dupSec = $('cl-dup-section');
     const dupList = $('cl-dup-list');
-    const clusters = data.clusters || [];
-    $('cl-dup-caption').textContent = `${clusters.length} cụm có từ 2 tin đăng trở lên`;
-    if (!clusters.length) {
-      dupList.innerHTML = '<div class="empty-box"><p class="empty-title">Không phát hiện tin đăng trùng lặp</p><p class="empty-desc">Tất cả sản phẩm trong tập đầu vào đều là các mã SKU độc lập.</p></div>';
-    } else {
-      dupList.innerHTML = clusters
-        .map((c) => {
-          const priceSpan = c.min_price && c.max_price && c.min_price !== c.max_price
-            ? `<span class="tag tag-ok">${esc(c.min_price)} → ${esc(c.max_price)}${c.price_spread ? ` · Chênh ${esc(c.price_spread)}` : ''}</span>`
-            : c.min_price
-              ? `<span class="tag">${esc(c.min_price)}</span>`
+    const showDups = f === 'all' || f === 'dups';
+    dupSec.classList.toggle('hidden', !showDups);
+    $('cl-dup-caption').textContent = `${clusters.length} nhóm có từ 2 tin đăng trở lên`;
+
+    if (showDups) {
+      if (!clusters.length) {
+        dupList.innerHTML = q
+          ? '<div class="empty-box"><p class="empty-title">Không có nhóm trùng nào khớp từ khóa lọc</p><p class="empty-desc">Hãy thử xóa ô tìm kiếm hoặc chuyển sang tab Tất cả.</p></div>'
+          : '<div class="empty-box"><p class="empty-title">Chưa có nhóm sản phẩm trùng nhau trong đợt này</p><p class="empty-desc">Các tin bạn chọn hiện đều là sản phẩm độc lập. Hãy thử quét một trang tìm kiếm Shopee/Lazada hoặc chuyển sang mục "Dán nhanh" và bấm "Điền & chạy thử 8 tin mẫu".</p></div>';
+      } else {
+        dupList.innerHTML = clusters
+          .map((c, idx) => {
+            const priceSpan = c.min_price && c.max_price && c.min_price !== c.max_price
+              ? `<span class="tag tag-ok">Từ ${esc(c.min_price)}${c.price_spread ? ` · Tiết kiệm ${esc(c.price_spread)}` : ` → ${esc(c.max_price)}`}</span>`
+              : c.min_price
+                ? `<span class="tag">${esc(c.min_price)}</span>`
+                : '';
+            const varTag = c.matched_variants?.length
+              ? `<span class="tag tag-accent">Khớp phân loại: ${esc(c.matched_variants.join(', '))}</span>`
               : '';
-          const varTag = c.matched_variants?.length
-            ? `<span class="tag tag-accent">Khớp Loại: ${esc(c.matched_variants.join(', '))}</span>`
-            : '';
-          const membersHtml = c.items
-            .map(
-              (m) => `
-            <div class="cluster-member">
-              <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
-              <div class="row-info">
-                <div class="row-title">${esc(m.title)}</div>
-                <div class="row-meta">
-                  <span>${esc(m.source)}</span>
-                  ${m.noise_tag && m.noise_tag !== 'Sạch' ? `<span>·</span><span class="tag tag-warn">${esc(m.noise_tag)}</span>` : ''}
-                  ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+            const membersHtml = (c.items || [])
+              .map(
+                (m, mIdx) => `
+              <div class="cluster-member${m.is_cheapest ? ' is-cheapest-row' : ''}">
+                <span class="member-rank">#${mIdx + 1}</span>
+                <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
+                <div class="row-info">
+                  <div class="row-title">${esc(m.title)}</div>
+                  <div class="row-meta">
+                    <span>${esc(m.source)}</span>
+                    ${m.noise_tag && m.noise_tag !== 'Sạch' ? `<span>·</span><span class="tag tag-warn">${esc(m.noise_tag)}</span>` : ''}
+                    ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-primary)">Mở shop</a>` : ''}
+                  </div>
+                </div>
+                <div class="member-price-col">
+                  ${m.price ? `<span class="mono" style="font-size:13.5px; color:var(--text-primary)">${esc(m.price)}</span>` : '<span class="panel-meta">Chưa có giá</span>'}
+                  ${m.is_cheapest ? '<span class="tag tag-ok">Rẻ nhất</span>' : ''}
+                </div>
+              </div>`
+              )
+              .join('');
+            return `
+            <article class="cluster-card">
+              <div class="cluster-card-head">
+                <div class="cluster-head-left">
+                  <span class="cluster-id">Nhóm ${idx + 1}</span>
+                  <span class="cluster-title" title="${esc(c.canonical_title)}">${esc(c.canonical_title)}</span>
+                </div>
+                <div class="cluster-head-right">
+                  <span class="tag">${c.size} shop</span>
+                  ${priceSpan}
+                  ${varTag}
+                  <span class="tag mono" title="Điểm tương đồng trung bình NAM-PM và phân bổ cổng ảnh/chữ">Độ khớp ${pct(c.avg_match_prob)}</span>
                 </div>
               </div>
-              <div class="member-price-col">
-                ${m.price ? `<span class="mono" style="font-size:13.5px; color:var(--text-primary)">${esc(m.price)}</span>` : '<span class="panel-meta">--</span>'}
-                ${m.is_cheapest ? '<span class="tag tag-ok">Rẻ nhất cụm</span>' : ''}
-              </div>
-            </div>`
-            )
-            .join('');
-          return `
-          <article class="cluster-card">
-            <div class="cluster-card-head">
-              <div class="cluster-head-left">
-                <span class="cluster-id">${esc(c.cluster_id)}</span>
-                <span class="cluster-title" title="${esc(c.canonical_title)}">${esc(c.canonical_title)}</span>
-              </div>
-              <div class="cluster-head-right">
-                <span class="tag">${c.size} shop</span>
-                ${priceSpan}
-                ${varTag}
-                <span class="tag mono">NAM-PM ${pct(c.avg_match_prob)} · A${Math.round(c.avg_g_img * 100)}/C${Math.round(c.avg_g_txt * 100)}</span>
-              </div>
-            </div>
-            <div>${membersHtml}</div>
-          </article>`;
-        })
-        .join('');
+              <div>${membersHtml}</div>
+            </article>`;
+          })
+          .join('');
+      }
     }
 
-    // Blocked conflicts
-    const blocked = data.blocked_conflicts || [];
+    // 2. Blocked sibling-SKU conflicts
+    const rawBlocked = data.blocked_conflicts || [];
+    const blocked = q
+      ? rawBlocked.filter((b) => matchesText(b.title_a) || matchesText(b.title_b) || matchesText((b.reasons || []).join(' ')))
+      : rawBlocked;
     const bPanel = $('cl-blocked-panel');
-    if (blocked.length) {
-      bPanel.classList.remove('hidden');
-      $('cl-blocked-list').innerHTML = blocked
-        .map(
-          (b) => `
-        <div class="conflict-row">
-          <div class="row-info">
-            <div style="font-size:13px; color:var(--text-primary);">${esc(b.title_a)} <span style="color:var(--err)">≠</span> ${esc(b.title_b)}</div>
-            <div class="row-meta">${esc(b.reasons.join(' · '))}</div>
-          </div>
-          <span class="tag tag-err mono">Chặn ghép · Nơ-ron ${pct(b.neural_prob)} → ${pct(b.calibrated_prob)}</span>
-        </div>`
-        )
-        .join('');
-    } else {
-      bPanel.classList.add('hidden');
+    const showBlocked = (f === 'all' && blocked.length > 0) || f === 'blocked';
+    bPanel.classList.toggle('hidden', !showBlocked);
+    if (showBlocked) {
+      if (!blocked.length) {
+        $('cl-blocked-list').innerHTML = '<p class="panel-meta" style="padding:12px 0;">Không có cặp xung đột cùng hãng nào trong danh sách này.</p>';
+      } else {
+        $('cl-blocked-list').innerHTML = blocked
+          .map(
+            (b) => `
+          <div class="conflict-row">
+            <div class="row-info">
+              <div class="conflict-pair">
+                <span>${esc(b.title_a)}</span>
+                <span class="conflict-sep">KHÁC LOẠI</span>
+                <span>${esc(b.title_b)}</span>
+              </div>
+              <div class="row-meta">${esc((b.reasons || []).join(' · '))}</div>
+            </div>
+            <span class="tag tag-err" title="Điểm trước và sau kiểm định thuộc tính SKU">Đã tách riêng</span>
+          </div>`
+          )
+          .join('');
+      }
     }
 
-    // Singletons
-    const singles = data.singletons || [];
+    // 3. Singletons
+    const rawSingles = data.singletons || [];
+    const singles = q
+      ? rawSingles.filter((m) => matchesText(m.title) || matchesText(m.source))
+      : rawSingles;
     const sSec = $('cl-single-section');
-    if (singles.length) {
-      sSec.classList.remove('hidden');
-      $('cl-single-caption').textContent = `${singles.length} sản phẩm độc lập`;
-      $('cl-single-grid').innerHTML = singles
-        .map(
-          (m) => `
-        <div class="singleton-item">
-          <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
-          <div class="row-info">
-            <div class="row-title">${esc(m.title)}</div>
-            <div class="row-meta">
-              <span>${esc(m.source)}</span>
-              ${m.price ? `<span>·</span><span class="mono">${esc(m.price)}</span>` : ''}
+    const showSingles = (f === 'all' && singles.length > 0) || f === 'singles';
+    sSec.classList.toggle('hidden', !showSingles);
+    if (showSingles) {
+      $('cl-single-caption').textContent = `${singles.length} sản phẩm chỉ xuất hiện ở 1 tin đăng`;
+      if (!singles.length) {
+        $('cl-single-grid').innerHTML = '<div class="empty-box" style="grid-column:1/-1;"><p class="empty-title">Không có sản phẩm đứng riêng lẻ nào</p></div>';
+      } else {
+        $('cl-single-grid').innerHTML = singles
+          .map(
+            (m) => `
+          <div class="singleton-item">
+            <img class="member-thumb" src="${esc(m.image_url)}" alt="${esc(m.title)}" loading="lazy">
+            <div class="row-info">
+              <div class="row-title">${esc(m.title)}</div>
+              <div class="row-meta">
+                <span>${esc(m.source)}</span>
+                ${m.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(m.price)}</span>` : ''}
+                ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+              </div>
             </div>
-          </div>
-        </div>`
-        )
-        .join('');
-    } else {
-      sSec.classList.add('hidden');
+          </div>`
+          )
+          .join('');
+      }
     }
   }
 
@@ -1537,11 +1865,49 @@
       const btn = e.target.closest('button[data-cmode]');
       if (btn) switchClusterMode(btn.dataset.cmode);
     });
+    $('cl-clips-picker-grid').addEventListener('change', (e) => {
+      const cb = e.target.closest('input[data-pick-clip]');
+      if (!cb) return;
+      const cid = cb.dataset.pickClip;
+      if (cb.checked) state.cluster.selectedClipIds.add(cid);
+      else state.cluster.selectedClipIds.delete(cid);
+      renderClusterClipsPicker();
+    });
+    $('cl-select-all-clips').addEventListener('click', () => {
+      state.clips.forEach((c) => state.cluster.selectedClipIds.add(c.id));
+      renderClusterClipsPicker();
+    });
+    $('cl-clear-all-clips').addEventListener('click', () => {
+      state.cluster.selectedClipIds.clear();
+      renderClusterClipsPicker();
+    });
+    $('cluster-quick-input').addEventListener('input', updateQuickTextCounter);
+    $('fill-quick-sample-btn').addEventListener('click', () => {
+      $('cluster-quick-input').value = QUICK_SAMPLE_LINES;
+      updateQuickTextCounter();
+      runClusterQuick();
+    });
+    $('run-cluster-quick-btn').addEventListener('click', runClusterQuick);
     $('run-cluster-bench-btn').addEventListener('click', runClusterBenchmark);
     $('run-cluster-clips-btn').addEventListener('click', runClusterClips);
     $('run-cluster-upload-btn').addEventListener('click', runClusterUpload);
     $('export-cluster-csv').addEventListener('click', () => {
       window.location.href = '/api/cluster/export-csv';
+    });
+    $('cl-result-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-rfilter]');
+      if (!btn) return;
+      state.cluster.resultFilter = btn.dataset.rfilter;
+      document.querySelectorAll('#cl-result-tabs [data-rfilter]').forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', String(active));
+      });
+      renderFilteredClusterSections();
+    });
+    $('cl-result-search').addEventListener('input', (e) => {
+      state.cluster.resultQuery = e.target.value || '';
+      renderFilteredClusterSections();
     });
 
     const csvDz = $('csv-dropzone');
@@ -1620,10 +1986,19 @@
   async function handleUrlParams() {
     const params = new URLSearchParams(window.location.search);
     if (params.get('view') === 'cluster') {
-      switchView('cluster');
-      if (params.get('src') === 'clips') {
+      switchView('cluster', { autoRun: false });
+      const src = params.get('src') || params.get('mode') || '';
+      if (src === 'clips') {
+        state.clips.forEach((c) => state.cluster.selectedClipIds.add(c.id));
         switchClusterMode('clips');
-        await runClusterClips();
+        if (state.clips.length >= 2) {
+          await runClusterClips();
+        }
+      } else if (src === 'quick' || src === 'upload') {
+        switchClusterMode('quick');
+      } else {
+        switchClusterMode('benchmark');
+        await runClusterBenchmark();
       }
       return true;
     }

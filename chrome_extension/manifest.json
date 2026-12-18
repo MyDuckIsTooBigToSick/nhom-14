@@ -1,10 +1,11 @@
 {
   "manifest_version": 3,
-  "name": "NAM-PM · Bắt sản phẩm Shopee & Lazada",
-  "version": "1.0.0",
-  "description": "Gửi trực tiếp ảnh và tiêu đề sản phẩm từ Shopee, Lazada, Tiki sang NAM-PM Workbench để đối khớp đa phương thức 2 tầng.",
+  "name": "NAM-PM · Gom & So Giá Shop Shopee/Lazada",
+  "version": "2.0.0",
+  "description": "Tự động quét và gom tất cả các shop bán hàng giống/tương tự trên màn hình Shopee, Lazada, Tiki thành 1 danh sách xếp từ giá rẻ nhất bằng AI NAM-PM v2.",
   "permissions": [
     "activeTab",
+    "tabs",
     "scripting",
     "storage"
   ],
@@ -16,7 +17,7 @@
     "http://localhost:8000/*"
   ],
   "action": {
-    "default_title": "NAM-PM · Đối khớp sản phẩm",
+    "default_title": "NAM-PM · Xem danh sách shop tương tự",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",
@@ -31,5 +32,18 @@
   },
   "background": {
     "service_worker": "background.js"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.shopee.vn/*",
+        "https://*.lazada.vn/*",
+        "https://*.tiki.vn/*"
+      ],
+      "js": [
+        "content_overlay.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
 }
