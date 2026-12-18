@@ -22,6 +22,10 @@
       title: 'Tiện ích trình duyệt',
       subtitle: 'Hộp thư nhận trực tiếp sản phẩm từ Shopee, Lazada và Tiki qua tiện ích Chrome/Edge',
     },
+    learning: {
+      title: 'Học liên tục & Active Learning (NAM-PM v2)',
+      subtitle: 'Thu thập dữ liệu mới ngoài T0, duyệt ca bất định và cập nhật mô hình tăng dần có kiểm định chống quên',
+    },
   };
 
   const state = {
@@ -46,6 +50,7 @@
       a: { sampleId: '', clipId: '', file: null, previewUrl: '', label: 'Chưa chọn' },
       b: { sampleId: '', clipId: '', file: null, previewUrl: '', label: 'Chưa chọn' },
       lastFocusSide: 'a',
+      lastPairToken: '',
       busy: false,
     },
     cluster: {
@@ -136,6 +141,8 @@
 
     if (name === 'clips') {
       fetchClips();
+    } else if (name === 'learning') {
+      fetchLearningDashboard();
     } else if (name === 'cluster' && !state.cluster.hasResult && !state.cluster.busy) {
       runClusterBenchmark();
     }
@@ -151,10 +158,16 @@
       $('engine-dot').className = 'status-dot ready';
       $('engine-status-text').textContent = 'Sẵn sàng';
       $('engine-device').textContent = data.device.toUpperCase();
-      $('engine-encoder').textContent = data.multilingual ? 'mCLIP · Đa ngữ' : 'CLIP ViT-B/32';
+      $('engine-encoder').textContent = data.use_v2
+        ? `v2 · CE${data.ocr_active ? '+OCR' : ''}`
+        : (data.multilingual ? 'mCLIP · Đa ngữ' : 'CLIP ViT-B/32');
       $('engine-threshold').textContent = `τ = ${data.nampm_threshold}`;
       $('nav-catalog-count').textContent = String(data.catalog_size);
       $('nav-clips-count').textContent = String(data.clips_count);
+      const lBadge = $('nav-learning-count');
+      if (lBadge && data.lake_stats) {
+        lBadge.textContent = String(data.lake_stats.pending_uncertain_queue || 0);
+      }
       $('tel-cat-size').textContent = String(data.catalog_size);
       $('tel-th').textContent = `τ = ${data.nampm_threshold}`;
       if (data.extension_dir) {
@@ -433,6 +446,8 @@
               ${item.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(item.price)}</span>` : ''}
               ${item.page_url ? `<span>·</span><a href="${esc(item.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
               ${isGroundTruth ? '<span class="tag tag-accent">Khớp mẫu gốc</span>' : ''}
+              ${item.is_ood ? `<span class="tag tag-warn">Ngoài T0 (OOD ${pct(item.ood_score)})</span>` : ''}
+              ${item.ce_prob != null ? `<span class="tag mono">CE ${pct(item.ce_prob)}</span>` : ''}
               ${item.sku_audit?.matched_variant ? `<span class="tag tag-ok">Khớp Loại: ${esc(item.sku_audit.matched_variant.variant)}</span>` : ''}
               ${item.sku_audit?.has_conflict ? `<span class="tag tag-err" title="${esc(item.sku_audit.conflicts.map(c => c.detail).join(' · '))}">Xung đột SKU</span>` : ''}
             </div>
@@ -454,6 +469,7 @@
           </div>
           <div class="row-actions">
             <button type="button" class="btn btn-secondary btn-sm" data-inspect-idx="${i}">Chi tiết</button>
+            ${item.pair_token ? `<button type="button" class="btn btn-ghost btn-sm" data-fb-token="${esc(item.pair_token)}" data-fb-label="1" title="Xác nhận cùng sản phẩm">Đúng</button><button type="button" class="btn btn-ghost btn-sm" data-fb-token="${esc(item.pair_token)}" data-fb-label="0" title="Báo sai (khác sản phẩm)">Sai</button>` : ''}
           </div>
         </div>`;
       })
@@ -671,9 +687,13 @@
 
   function renderCompareResult(data) {
     $('cmp-results').classList.remove('hidden');
-    const { nampm, naive, similarities, processed_b, cues_a, cues_b, latency_ms } = data;
+    state.compare.lastPairToken = data.pair_token || '';
+    const { nampm, naive, similarities, processed_a, processed_b, cues_a, cues_b, latency_ms, cross_encoder } = data;
 
-    $('cmp-latency-label').textContent = `Suy luận QCA-Gate: ${latency_ms.infer} ms · Tổng: ${latency_ms.total} ms`;
+    const ceTxt = cross_encoder ? ` · Cross-Encoder: ${pct(cross_encoder.ce_prob)}` : '';
+    const uncTxt = nampm.uncertainty != null ? ` · Bất định: ${pct(nampm.uncertainty)}` : '';
+    const oodTxt = nampm.is_ood ? ` · Ngoài T0 (OOD ${pct(nampm.ood_score)})` : '';
+    $('cmp-latency-label').textContent = `Suy luận v2: ${latency_ms.infer} ms${ceTxt}${uncTxt}${oodTxt}`;
 
     $('cmp-nam-prob').textContent = pct(nampm.prob);
     $('cmp-nam-th').textContent = String(nampm.threshold);
@@ -735,7 +755,8 @@
     naiveTag.className = `tag ${naive.is_match ? 'tag-ok' : 'tag-err'}`;
 
     $('cmp-proc-b-img').src = processed_b.image;
-    $('cmp-proc-b-title').textContent = processed_b.title;
+    const ocrNoteB = processed_b.ocr_text ? ` [OCR: ${processed_b.ocr_text}]` : '';
+    $('cmp-proc-b-title').textContent = `${processed_b.title}${ocrNoteB}`;
 
     $('cmp-cos-img').textContent = similarities.cos_img.toFixed(3);
     $('cmp-cos-txt').textContent = similarities.cos_txt.toFixed(3);
@@ -1150,6 +1171,166 @@
     }
   }
 
+  /* ======================== VIEW 5: CONTINUAL & ACTIVE LEARNING ======================== */
+  async function submitFeedbackAction(payload) {
+    try {
+      const res = await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await parseJsonSafe(res);
+      showToast(payload.label === 1 ? 'Đã lưu phản hồi: Cùng sản phẩm' : 'Đã lưu phản hồi: Khác sản phẩm');
+      await fetchHealth();
+      if (state.view === 'learning') await fetchLearningDashboard();
+      return data;
+    } catch (err) {
+      showToast(err.message || 'Không thể lưu phản hồi');
+    }
+  }
+
+  async function fetchLearningDashboard() {
+    try {
+      const [sRes, qRes] = await Promise.all([
+        fetch('/api/learning/status'),
+        fetch('/api/learning/queue?limit=25'),
+      ]);
+      const st = await parseJsonSafe(sRes);
+      const qd = await parseJsonSafe(qRes);
+
+      $('lrn-kpi-items').textContent = String(st.stats.lake_items || 0);
+      $('lrn-kpi-human').textContent = String(st.stats.human_feedback_pairs || 0);
+      $('lrn-kpi-pseudo').textContent = String(st.stats.teacher_pseudo_pairs || 0);
+      $('lrn-kpi-queue').textContent = String(st.stats.pending_uncertain_queue || 0);
+      $('lrn-kpi-ver').textContent = `${st.model_version} (T=${st.temperature})`;
+      const lBadge = $('nav-learning-count');
+      if (lBadge) lBadge.textContent = String(st.stats.pending_uncertain_queue || 0);
+
+      const qList = $('lrn-queue-list');
+      const qEmpty = $('lrn-queue-empty');
+      const items = qd.queue || [];
+      if (!items.length) {
+        qList.innerHTML = '';
+        qEmpty.classList.remove('hidden');
+      } else {
+        qEmpty.classList.add('hidden');
+        qList.innerHTML = items
+          .map(
+            (q) => `
+          <div class="learning-queue-row">
+            <div class="row-info">
+              <div class="row-title">${esc(q.title_a)} <span style="color:var(--accent)">↔</span> ${esc(q.title_b)}</div>
+              <div class="row-meta">
+                <span class="tag mono">Dự đoán ${pct(q.pred_prob)}</span>
+                <span class="tag tag-warn mono">Bất định ${pct(q.uncertainty)}</span>
+                <span class="tag mono">OOD ${pct(q.ood_score)}</span>
+                <span>${esc(q.domain)}</span>
+              </div>
+            </div>
+            <div class="clip-actions">
+              <button type="button" class="btn btn-primary btn-sm" data-q-action="pos" data-qid="${esc(q.queue_id)}">Cùng SP (1)</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-q-action="neg" data-qid="${esc(q.queue_id)}">Khác SP (0)</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-q-action="dismiss" data-qid="${esc(q.queue_id)}">Bỏ qua</button>
+            </div>
+          </div>`
+          )
+          .join('');
+      }
+
+      const vBox = $('lrn-versions-box');
+      const vers = st.versions || [];
+      if (!vers.length) {
+        vBox.innerHTML = '<p class="panel-meta">Chưa có bản cập nhật học liên tục nào (đang chạy bản huấn luyện gốc M8_NAM_PM_v2).</p>';
+      } else {
+        vBox.innerHTML = `
+          <table class="cue-table">
+            <thead>
+              <tr>
+                <th>Phiên bản</th>
+                <th>Dữ liệu mới (Người / Teacher)</th>
+                <th class="num-col">T0 AUC (Trước → Sau)</th>
+                <th class="num-col">T_new F1 (Trước → Sau)</th>
+                <th>Trạng thái</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${vers
+                .map(
+                  (v) => `
+                <tr>
+                  <td class="mono">${esc(v.version_id)}</td>
+                  <td class="mono">${v.n_human_pairs} / ${v.n_pseudo_pairs} (+${v.n_replay_pairs} replay)</td>
+                  <td class="mono">${Number(v.t0_auc_before).toFixed(3)} → ${Number(v.t0_auc_after).toFixed(3)}</td>
+                  <td class="mono">${Number(v.tnew_f1_before).toFixed(3)} → ${Number(v.tnew_f1_after).toFixed(3)}</td>
+                  <td><span class="tag ${v.promoted ? 'tag-ok' : 'tag-err'}">${v.promoted ? 'Đã phê duyệt' : 'Từ chối (An toàn)'}</span></td>
+                </tr>`
+                )
+                .join('')}
+            </tbody>
+          </table>`;
+      }
+    } catch (err) {
+      showToast(err.message || 'Lỗi tải trạng thái Học liên tục');
+    }
+  }
+
+  async function runAutoHarvest() {
+    const btn = $('btn-learning-harvest');
+    btn.disabled = true;
+    btn.textContent = 'Đang tự thu thập...';
+    try {
+      const res = await fetch('/api/learning/harvest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ domain: 'live_lake', max_pairs: 60 }),
+      });
+      const data = await parseJsonSafe(res);
+      showToast(`Đã tự thu thập ${data.harvested_total} cặp (${data.harvested_pos} dương, ${data.harvested_neg} âm khó)`);
+      await fetchLearningDashboard();
+      await fetchHealth();
+    } catch (err) {
+      showToast(err.message || 'Tự thu thập thất bại');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Tự thu thập cặp từ dữ liệu mới';
+    }
+  }
+
+  async function runContinualUpdate() {
+    const btn = $('btn-learning-update');
+    btn.disabled = true;
+    btn.textContent = 'Đang huấn luyện thích nghi...';
+    try {
+      const res = await fetch('/api/learning/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ epochs: 12, lr: 0.0005, min_new_pairs: 4 }),
+      });
+      const data = await parseJsonSafe(res);
+      const box = $('lrn-update-report');
+      box.className = `audit-box mt-4${data.updated ? ' is-variant-match' : ''}`;
+      if (data.updated) {
+        box.innerHTML = `
+          <div class="audit-head">
+            <span>Cập nhật thành công phiên bản ${esc(data.version_id)} (${data.elapsed_sec}s)</span>
+            <span class="mono">Temp=${data.temperature}</span>
+          </div>
+          <div class="audit-item">T0 Holdout AUC: ${data.t0_before.auc} → ${data.t0_after.auc} (không quên T0) · Dữ liệu mới F1: ${data.tnew_before.f1} → ${data.tnew_after.f1}</div>`;
+        showToast('Đã nâng cấp mô hình NAM-PM v2 thành công!');
+      } else {
+        box.innerHTML = `<div class="audit-item">${esc(data.reason || data.notes || 'Chưa đủ điều kiện cập nhật')}</div>`;
+        showToast(data.reason || 'Chưa đủ dữ liệu mới để cập nhật');
+      }
+      await fetchLearningDashboard();
+      await fetchHealth();
+    } catch (err) {
+      showToast(err.message || 'Lỗi khi cập nhật mô hình');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Cập nhật mô hình (Continual Update)';
+    }
+  }
+
   /* ======================== EVENT WIRING ======================== */
   function wireEvents() {
     // Sidebar nav
@@ -1200,8 +1381,57 @@
     });
 
     $('search-results-body').addEventListener('click', (e) => {
+      const fbBtn = e.target.closest('button[data-fb-token]');
+      if (fbBtn) {
+        submitFeedbackAction({ pair_token: fbBtn.dataset.fbToken, label: Number(fbBtn.dataset.fbLabel) });
+        fbBtn.disabled = true;
+        return;
+      }
       const btn = e.target.closest('button[data-inspect-idx]');
       if (btn) openCandidateInspector(Number(btn.dataset.inspectIdx));
+    });
+
+    $('cmp-fb-pos')?.addEventListener('click', () => {
+      if (state.compare.lastPairToken) {
+        submitFeedbackAction({ pair_token: state.compare.lastPairToken, label: 1 });
+      }
+    });
+    $('cmp-fb-neg')?.addEventListener('click', () => {
+      if (state.compare.lastPairToken) {
+        submitFeedbackAction({ pair_token: state.compare.lastPairToken, label: 0 });
+      }
+    });
+
+    $('btn-learning-refresh')?.addEventListener('click', fetchLearningDashboard);
+    $('btn-learning-harvest')?.addEventListener('click', runAutoHarvest);
+    $('btn-learning-update')?.addEventListener('click', runContinualUpdate);
+    $('btn-learning-rollback-base')?.addEventListener('click', async () => {
+      try {
+        const res = await fetch('/api/learning/rollback', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ version_id: 'base' }),
+        });
+        await parseJsonSafe(res);
+        showToast('Đã khôi phục về mô hình gốc M8_NAM_PM_v2');
+        await fetchLearningDashboard();
+        await fetchHealth();
+      } catch (err) {
+        showToast(err.message || 'Không thể khôi phục');
+      }
+    });
+    $('lrn-queue-list')?.addEventListener('click', async (e) => {
+      const btn = e.target.closest('button[data-q-action]');
+      if (!btn) return;
+      const act = btn.dataset.qAction;
+      const qid = btn.dataset.qid;
+      if (act === 'pos' || act === 'neg') {
+        await submitFeedbackAction({ queue_id: qid, label: act === 'pos' ? 1 : 0 });
+      } else if (act === 'dismiss') {
+        await fetch(`/api/learning/queue/${encodeURIComponent(qid)}/dismiss`, { method: 'POST' });
+        await fetchLearningDashboard();
+        await fetchHealth();
+      }
     });
 
     // Compare View

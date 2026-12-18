@@ -18,8 +18,11 @@ Thumbs.db
 # Large intermediate feature caches (>100MB, auto-regenerated when training)
 data/cache/
 
-# User-specific personal browser clips (auto-created at runtime)
+# User-specific personal browser clips & runtime Live Data Lake (auto-created at runtime)
 data/clipped_items/
+data/live_lake/
+checkpoints/versions/
+checkpoints/M8_NAM_PM_v2_live.pt
 
 # Cloned third-party reference tools & temporary test folders
 tools/

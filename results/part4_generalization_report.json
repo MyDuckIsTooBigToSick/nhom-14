@@ -1,0 +1,243 @@
+{
+  "elapsed_sec": 420.9,
+  "device": "cuda",
+  "nampm_v2_params": 139402,
+  "nampm_v1_params": 1130151,
+  "threshold": 0.43,
+  "temperature": 0.6184,
+  "vn_unseen_product_split": {
+    "train": {
+      "auc": 0.9946,
+      "f1": 0.9638,
+      "precision": 0.9604,
+      "recall": 0.9672,
+      "hard_neg_fpr": 0.0252,
+      "sibling_neg_fpr": 0.0991,
+      "ece": 0.0066,
+      "mean_uncertainty": 0.1457
+    },
+    "val": {
+      "auc": 0.9951,
+      "f1": 0.9623,
+      "precision": 0.9623,
+      "recall": 0.9623,
+      "hard_neg_fpr": 0.0135,
+      "sibling_neg_fpr": 0.1351,
+      "ece": 0.0068,
+      "mean_uncertainty": 0.1598
+    },
+    "unseen_test_neural": {
+      "auc": 0.9962,
+      "f1": 0.9636,
+      "precision": 0.9701,
+      "recall": 0.9571,
+      "hard_neg_fpr": 0.0123,
+      "sibling_neg_fpr": 0.0991,
+      "ece": 0.0094,
+      "mean_uncertainty": 0.158
+    },
+    "unseen_test_full": {
+      "auc": 0.9966,
+      "f1": 0.9624,
+      "precision": 0.9896,
+      "recall": 0.9366,
+      "hard_neg_fpr": 0.0089,
+      "sibling_neg_fpr": 0.0135,
+      "ece": 0.0219,
+      "mean_uncertainty": 0.158
+    }
+  },
+  "loco_unseen_category_benchmark": {
+    "heldout_category": "electronic",
+    "heldout_products": 300,
+    "heldout_pairs": 3590,
+    "v1_old_nampm": {
+      "auc": 0.9444,
+      "f1": 0.841,
+      "precision": 0.7846,
+      "recall": 0.906,
+      "hard_neg_fpr": 0.2994,
+      "sibling_neg_fpr": 0.0103,
+      "ece": 0.0884
+    },
+    "v2_new_neural": {
+      "auc": 0.9886,
+      "f1": 0.9432,
+      "precision": 0.9239,
+      "recall": 0.9633,
+      "hard_neg_fpr": 0.0467,
+      "sibling_neg_fpr": 0.2131,
+      "ece": 0.0106,
+      "mean_uncertainty": 0.2098
+    },
+    "v2_new_full": {
+      "auc": 0.9846,
+      "f1": 0.9315,
+      "precision": 0.963,
+      "recall": 0.902,
+      "hard_neg_fpr": 0.0292,
+      "sibling_neg_fpr": 0.0584,
+      "ece": 0.029,
+      "mean_uncertainty": 0.2098
+    }
+  },
+  "ood_8domain_benchmark": {
+    "v1_old_nampm": {
+      "n_pairs": 64,
+      "auc": 0.0967,
+      "f1": 0.3243,
+      "best_f1": 0.4103,
+      "best_th": 0.2,
+      "precision": 0.2857,
+      "recall": 0.375,
+      "sibling_fpr": 0.9375,
+      "paraphrase_recall": 0.375,
+      "ece": 0.7148,
+      "brier": 0.7081
+    },
+    "v2_new_neural": {
+      "n_pairs": 64,
+      "auc": 0.9775,
+      "f1": 0.8732,
+      "best_f1": 0.9091,
+      "best_th": 0.79,
+      "precision": 0.7949,
+      "recall": 0.9688,
+      "sibling_fpr": 0.25,
+      "paraphrase_recall": 0.9688,
+      "ece": 0.1228,
+      "brier": 0.1021
+    },
+    "v2_new_full": {
+      "n_pairs": 64,
+      "auc": 0.998,
+      "f1": 0.9841,
+      "best_f1": 0.9841,
+      "best_th": 0.43,
+      "precision": 1.0,
+      "recall": 0.9688,
+      "sibling_fpr": 0.0,
+      "paraphrase_recall": 0.9688,
+      "ece": 0.0157,
+      "brier": 0.0149
+    },
+    "v2_full_by_domain": {
+      "pc_hardware": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0019,
+        "brier": 0.0
+      },
+      "smartphones": {
+        "n_pairs": 8,
+        "auc": 0.875,
+        "f1": 0.8571,
+        "best_f1": 0.8571,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 0.75,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 0.75,
+        "ece": 0.056,
+        "brier": 0.0921
+      },
+      "footwear": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0287,
+        "brier": 0.004
+      },
+      "food_bev": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0195,
+        "brier": 0.0025
+      },
+      "supplements": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0588,
+        "brier": 0.0092
+      },
+      "auto_moto": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0024,
+        "brier": 0.0
+      },
+      "office_music": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.04,
+        "brier": 0.0089
+      },
+      "smart_home": {
+        "n_pairs": 8,
+        "auc": 1.0,
+        "f1": 1.0,
+        "best_f1": 1.0,
+        "best_th": 0.43,
+        "precision": 1.0,
+        "recall": 1.0,
+        "sibling_fpr": 0.0,
+        "paraphrase_recall": 1.0,
+        "ece": 0.0253,
+        "brier": 0.0024
+      }
+    },
+    "v2_full_errors": [
+      {
+        "pair_id": "ood_011",
+        "domain": "smartphones",
+        "pair_type": "pos_paraphrase",
+        "label": 1,
+        "prob": 0.1862,
+        "title_a": "Đồng hồ thông minh Apple Watch Series 9 GPS 41mm Viền Nhôm",
+        "title_b": "Apple Watch S9 41mm GPS bản vỏ nhôm dây cao su chính hãng VN/A",
+        "note": "Series 9 vs S9"
+      }
+    ]
+  }
+}

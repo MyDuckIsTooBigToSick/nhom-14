@@ -1,15 +1,19 @@
-"""Stage 3 Fine-Grained SKU Attribute & Packaging Variant Verifier for Vietnamese E-Commerce.
+"""Part 3: Domain-Agnostic Fine-Grained SKU Attribute & Structural Conflict Reasoner (v2).
 
-Addresses the classic "Hard Negative / Sibling-SKU" failure mode of bi-encoders
-(e.g. CeraVe Moisturizing Lotion 473ml vs CeraVe Foaming Facial Cleanser 473ml,
-iPhone 15 128GB vs 256GB, Sunhouse SHD6011 vs SHD6860, Shampoo vs Conditioner)
-where two products share the same brand, bottle/packaging silhouette, and promo layout
-so CLIP visual similarity stays high (~0.74) despite different functions, ingredients,
-formulas, capacities, model codes, or variant colors.
-
-Designed to stay 100% noise-safe:
-  - Never triggers false conflicts when either side has missing/corrupted text.
-  - Only flags explicit, mutually exclusive attribute contradictions present on BOTH sides.
+Replaces narrow hardcoded demo regexes with a general cross-domain attribute verification engine
+capable of handling unseen Vietnamese/English e-commerce categories without retraining:
+  1. Diacritic-invariant canonical parsing (works on accented & unaccented Shopee/Lazada titles).
+  2. Universal numeric + unit normalization with multi-value RAM/Storage set verification
+     (fixes the classic bug where `16GB 512GB` falsely matched `8GB 512GB` due to 512GB overlap!).
+  3. Universal alphanumeric model-code extraction (normalizes split/joined codes like `LBP 2900` == `LBP2900`,
+     `FX-580VN X` == `FX580VNX`, strips region suffixes like `HD9252/90` -> `HD9252`, distinguishes
+     `RTX 4060` != `RTX 4070`, `A500S` != `A810`, `F310` != `C40`, `WH-1000XM5` != `WH-1000XM4`).
+  4. Universal Edition / Tier / Trim detection (`Pro`, `Ultra`, `Max`, `Plus`, `Compact`, `Mini`, `Lite`, `Air`, `SE`, `FE`).
+  5. Universal Accessory / Replacement-Part vs Main-Product asymmetry detection (`dùng cho`, `thay thế cho`,
+     `hộp mực`, `lõi lọc`, `dây nguồn`, `ốp lưng`, `kính cường lực` vs main device).
+  6. Universal Apparel/Footwear size, Pack/Unit count, Flavor/Diet/Variety, and Color verification.
+  7. Multi-band HSV Packaging Chromatic Divergence (all 5 color bands, not just CeraVe green_teal!).
+  8. OCR-Augmented verification: automatically incorporates text read from packaging images when provided.
 """
 
 from __future__ import annotations
@@ -21,6 +25,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 from PIL import Image
 
+from src.noise_engine import strip_vn_diacritics
+
 
 def _norm(text: str) -> str:
     s = unicodedata.normalize("NFC", (text or "").lower())
@@ -29,179 +35,382 @@ def _norm(text: str) -> str:
     return s
 
 
-# Mutually exclusive PRIMARY product-type / function groups (Vietnamese + English)
-# Notice: use head-noun phrases ("sữa dưỡng ẩm", "kem dưỡng", "lotion") rather than bare
-# benefit words ("dưỡng ẩm") so "sữa rửa mặt giúp dưỡng ẩm dịu nhẹ" is classified strictly
-# as Cleanser, NOT Moisturizer!
+def _norm_ascii(text: str) -> str:
+    s = strip_vn_diacritics(text or "").lower()
+    # Keep slash/hyphen cues temporarily for model normalization, strip brackets except content
+    s = re.sub(r"[\[\]\(\)\{\},|•·–—_+*]+", " ", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s
+
+
+# Broad cross-domain primary product-type taxonomy (ASCII / diacritic-free patterns!)
 PRODUCT_TYPES: List[Tuple[str, str, List[str]]] = [
-    # Cosmetics & Skincare (distinct functions even under same brand like CeraVe, La Roche-Posay, Cetaphil)
-    ("cleanser", "Sữa rửa mặt / Gel rửa mặt (Cleanser)", [
-        r"\bsữa rửa mặt\b", r"\bgel rửa mặt\b", r"\bbọt rửa mặt\b", r"\bnước rửa mặt\b",
+    # Cosmetics & Skincare
+    ("cleanser", "Sữa rửa mặt / Cleanser", [
+        r"\bsua rua mat\b", r"\bgel rua mat\b", r"\bbot rua mat\b", r"\bnuoc rua mat\b", r"\bsrm\b",
         r"\bfacial cleanser\b", r"\bfoaming cleanser\b", r"\bhydrating cleanser\b",
         r"\bcleansing gel\b", r"\bcleansing foam\b", r"\bface wash\b", r"\bcleanser\b",
     ]),
-    ("moisturizer", "Sữa dưỡng ẩm / Kem dưỡng (Lotion / Cream)", [
-        r"\bsữa dưỡng ẩm\b", r"\bsữa dưỡng thể\b", r"\bkem dưỡng ẩm\b", r"\bkem dưỡng da\b",
-        r"\bdưỡng ẩm toàn thân\b", r"\bmoisturiz\w*\s+lotion\b", r"\bmoisturiz\w*\s+cream\b",
+    ("moisturizer", "Sữa / Kem dưỡng ẩm (Lotion / Cream)", [
+        r"\bsua duong am\b", r"\bsua duong the\b", r"\bkem duong am\b", r"\bkem duong da\b",
+        r"\bduong am toan than\b", r"\bmoisturiz\w*\s+lotion\b", r"\bmoisturiz\w*\s+cream\b",
         r"\bdaily moisturiz\w*\b", r"\bbody lotion\b", r"\blotion\b", r"\bmoisturizer\b",
     ]),
     ("sunscreen", "Kem chống nắng (Sunscreen)", [
-        r"\bkem chống nắng\b", r"\bsữa chống nắng\b", r"\bgel chống nắng\b", r"\bxịt chống nắng\b",
-        r"\bsunscreen\b", r"\bsunblock\b", r"\bsun cream\b",
+        r"\bkem chong nang\b", r"\bsua chong nang\b", r"\bgel chong nang\b", r"\bxit chong nang\b",
+        r"\bkcn\b", r"\bsunscreen\b", r"\bsunblock\b", r"\bsun cream\b",
     ]),
-    ("serum", "Tinh chất / Serum", [
-        r"\bserum\b", r"\btinh chất\b", r"\bampoule\b", r"\bessence\b",
-    ]),
-    ("toner", "Nước hoa hồng / Toner", [
-        r"\btoner\b", r"\bnước hoa hồng\b", r"\bnước cân bằng\b",
-    ]),
-    ("makeup_remover", "Nước / Dầu tẩy trang", [
-        r"\btẩy trang\b", r"\bmicellar\b", r"\bmakeup remover\b",
-    ]),
-    ("exfoliant", "Tẩy tế bào chết (Scrub / Exfoliant)", [
-        r"\btẩy tế bào chết\b", r"\btẩy da chết\b", r"\bexfoliat\w*\b", r"\bscrub\b",
-    ]),
-    ("shampoo", "Dầu gội (Shampoo)", [
-        r"\bdầu gội\b", r"\bgội đầu\b", r"\bdầu khô\b", r"\bdry shampoo\b", r"\bshampoo\b",
-    ]),
-    ("conditioner", "Dầu xả / Kem ủ tóc (Conditioner)", [
-        r"\bdầu xả\b", r"\bdầu gội xả\b", r"\bkem xả\b", r"\bủ tóc\b", r"\bconditioner\b",
-    ]),
-    ("body_wash", "Sữa tắm (Body Wash)", [
-        r"\bsữa tắm\b", r"\bgel tắm\b", r"\bbody wash\b", r"\bshower gel\b",
-    ]),
-    ("lip_scrub", "Tẩy tế bào chết môi (Lip Scrub)", [
-        r"\btẩy tế bào chết môi\b", r"\btẩy da chết môi\b", r"\blip\s*scrub\b",
-        r"\bpantenolips\s*scrub\b", r"\bscrub\b",
-    ]),
-    ("sleeping_mask", "Mặt nạ ngủ (Sleeping Mask)", [
-        r"\bmặt nạ ngủ\b", r"\bsleeping mask\b", r"\blip sleeping\b",
-    ]),
-    ("sheet_mask", "Mặt nạ giấy / Mặt nạ thạch (Mask)", [
-        r"\bmặt nạ giấy\b", r"\bmặt nạ thạch\b", r"\bmặt nạ dưỡng\b", r"\bmặt nạ\b",
-        r"\bsheet mask\b", r"\bhyper mask\b", r"\bmask\b",
-    ]),
-    ("toner_pad", "Toner Pad / Miếng cân bằng da", [
-        r"\btoner pad\b", r"\bpad chuyên biệt\b",
-    ]),
-    ("lip_balm", "Son dưỡng môi (Lip Balm / Healbalm / Healssence)", [
-        r"\bson dưỡng môi\b", r"\bson dưỡng\b", r"\bdưỡng môi\b", r"\blip balm\b",
-        r"\bhealbalm\b", r"\bhealssence\b",
-    ]),
-    ("lipstick", "Son màu / Son thỏi / Son kem (Lipstick)", [
-        r"\bson thỏi\b", r"\bson kem\b", r"\bson lì\b", r"\bson bóng\b",
-        r"\blipstick\b", r"\blip tint\b",
-    ]),
-    ("perfume", "Nước hoa / Tinh dầu thơm", [
-        r"\bnước hoa\b", r"\btinh dầu thơm\b", r"\bperfume\b", r"\beau de\b",
-    ]),
-    # Home & Kitchen
-    ("pan", "Chảo (Pan)", [r"\bchảo\b", r"\bfrying pan\b", r"\bskillet\b"]),
-    ("pot", "Nồi (Pot)", [r"\bnồi inox\b", r"\bnồi nấu\b", r"\bnồi lẩu\b", r"\bnồi mì\b", r"\bnồi cơm\b", r"\bnồi chiên\b"]),
-    ("stove", "Bếp điện / Bếp từ / Bếp hồng ngoại", [r"\bbếp hồng ngoại\b", r"\bbếp từ\b", r"\bbếp điện\b", r"\bbếp gas\b"]),
-    ("blender", "Máy xay / Máy ép", [r"\bmáy xay\b", r"\bmáy ép\b", r"\bblender\b"]),
-    ("vacuum", "Máy hút bụi", [r"\bmáy hút bụi\b", r"\bvacuum\b"]),
-    # Electronics & Accessories
-    ("phone_case", "Ốp lưng điện thoại", [r"\bốp lưng\b", r"\bốp điện thoại\b", r"\bphone case\b"]),
-    ("screen_protector", "Kính cường lực", [r"\bcường lực\b", r"\bscreen protector\b"]),
-    ("charger_cable", "Cáp sạc / Dây sạc", [r"\bcáp sạc\b", r"\bdây sạc\b", r"\bcharging cable\b"]),
-    ("charger_adapter", "Củ sạc / Bộ sạc", [r"\bcủ sạc\b", r"\bcốc sạc\b", r"\bcharger adapter\b"]),
+    ("serum", "Tinh chất / Serum", [r"\bserum\b", r"\btinh chat\b", r"\bampoule\b", r"\bessence\b"]),
+    ("toner", "Nước hoa hồng / Toner", [r"\btoner\b", r"\bnuoc hoa hong\b", r"\bnuoc can bang\b"]),
+    ("makeup_remover", "Tẩy trang", [r"\btay trang\b", r"\bmicellar\b", r"\bmakeup remover\b"]),
+    ("exfoliant", "Tẩy tế bào chết (Scrub)", [r"\btay te bao chet\b", r"\btay da chet\b", r"\bexfoliat\w*\b", r"\bscrub\b"]),
+    ("shampoo", "Dầu gội (Shampoo)", [r"\bdau goi\b", r"\bgoi dau\b", r"\bdry shampoo\b", r"\bshampoo\b"]),
+    ("conditioner", "Dầu xả / Kem ủ tóc", [r"\bdau xa\b", r"\bkem xa\b", r"\bu toc\b", r"\bconditioner\b"]),
+    ("body_wash", "Sữa tắm", [r"\bsua tam\b", r"\bgel tam\b", r"\bbody wash\b", r"\bshower gel\b"]),
+    ("lip_scrub", "Tẩy tế bào chết môi (Lip Scrub)", [r"\btay te bao chet moi\b", r"\btay da chet moi\b", r"\blip\s*scrub\b", r"\bpantenolips\s*scrub\b"]),
+    ("sleeping_mask", "Mặt nạ ngủ", [r"\bmat na ngu\b", r"\bsleeping mask\b", r"\blip sleeping\b"]),
+    ("sheet_mask", "Mặt nạ", [r"\bmat na giay\b", r"\bmat na thach\b", r"\bmat na duong\b", r"\bmat na\b", r"\bsheet mask\b"]),
+    ("toner_pad", "Toner Pad", [r"\btoner pad\b", r"\bpad chuyen biet\b"]),
+    ("lip_balm", "Son dưỡng môi", [r"\bson duong moi\b", r"\bson duong\b", r"\bduong moi\b", r"\blip balm\b", r"\bhealbalm\b", r"\bhealssence\b"]),
+    ("lipstick", "Son màu / Son thỏi / Son kem", [r"\bson thoi\b", r"\bson kem\b", r"\bson li\b", r"\bson bong\b", r"\blipstick\b", r"\blip tint\b"]),
+    ("perfume", "Nước hoa", [r"\bnuoc hoa\b", r"\btinh dau thom\b", r"\bperfume\b", r"\beau de\b"]),
+    # Computers, Smartphones & Electronics
+    ("laptop", "Laptop / Máy tính xách tay", [r"\blaptop\b", r"\bmay tinh xach tay\b", r"\bmacbook\b", r"\bnotebook\b"]),
+    ("gpu", "Card màn hình (GPU/VGA)", [r"\bcard man hinh\b", r"\bcard do hoa\b", r"\bvga\b", r"\bgeforce\b", r"\bradeon\b"]),
+    ("ssd", "Ổ cứng SSD / HDD", [r"\bo cung\b", r"\bssd\b", r"\bhdd\b", r"\bnvme\b"]),
+    ("keyboard", "Bàn phím", [r"\bban phim\b", r"\bkeyboard\b"]),
+    ("mouse", "Chuột máy tính", [r"\bchuot khong day\b", r"\bchuot may tinh\b", r"\bchuot gaming\b", r"\bchuot logitech\b", r"\bmouse\b"]),
+    ("smartphone", "Điện thoại (Smartphone)", [r"\bdien thoai\b", r"\bsmartphone\b", r"\biphone\b", r"\bgalaxy s\d+\b", r"\bredmi note\b"]),
+    ("smartwatch", "Đồng hồ thông minh", [r"\bdong ho thong minh\b", r"\bapple watch\b", r"\bsmartwatch\b", r"\bgalaxy watch\b"]),
+    ("tablet", "Máy tính bảng", [r"\bmay tinh bang\b", r"\btablet\b", r"\bipad\b"]),
     ("earphones", "Tai nghe", [r"\btai nghe\b", r"\bearbuds\b", r"\bheadphone\b", r"\bairpods\b"]),
-    ("camera", "Camera an ninh / Giám sát", [r"\bcamera\b"]),
-    ("tablet", "Máy tính bảng", [r"\bmáy tính bảng\b", r"\btablet\b", r"\bipad\b"]),
-    # Fashion
-    ("hat", "Mũ / Nón", [r"\bmũ\b", r"\bnón\b", r"\bberet\b", r"\bcap\b"]),
-    ("jacket", "Áo khoác", [r"\báo khoác\b", r"\bcadigan\b", r"\bcardigan\b", r"\bjacket\b", r"\bhoodie\b"]),
-    ("sandals", "Dép / Xăng đan", [r"\bxăng đan\b", r"\bdép\b", r"\bsandal\b"]),
-    ("socks", "Tất / Vớ", [r"\bđôi tất\b", r"\btất dài\b", r"\bvớ\b", r"\bsocks\b"]),
-    ("bag", "Túi xách / Balo", [r"\btúi đeo\b", r"\btúi xách\b", r"\bbalo\b", r"\bbackpack\b"]),
+    ("printer", "Máy in", [r"\bmay in\b", r"\bprinter\b"]),
+    ("calculator", "Máy tính khoa học", [r"\bmay tinh khoa hoc\b", r"\bmay tinh hoc sinh\b", r"\bmay tinh cam tay\b"]),
+    ("dashcam", "Camera hành trình", [r"\bcamera hanh trinh\b", r"\bcam hanh trinh\b", r"\bdash cam\b", r"\bdashcam\b"]),
+    ("camera", "Camera", [r"\bcamera\b"]),
+    # Home & Kitchen Appliances
+    ("air_fryer", "Nồi chiên không dầu", [r"\bnoi chien khong dau\b", r"\bnckd\b", r"\bair fryer\b"]),
+    ("air_purifier", "Máy lọc không khí", [r"\bmay loc khong khi\b", r"\bair purifier\b"]),
+    ("robot_vacuum", "Robot hút bụi", [r"\brobot hut bui\b", r"\brobot lau nha\b"]),
+    ("vacuum", "Máy hút bụi", [r"\bmay hut bui\b", r"\bvacuum\b"]),
+    ("steam_iron", "Bàn ủi / Bàn là", [r"\bban ui\b", r"\bban la\b", r"\bsteam iron\b"]),
+    ("pan", "Chảo", [r"\bchao\b", r"\bfrying pan\b", r"\bskillet\b"]),
+    ("pot", "Nồi", [r"\bnoi inox\b", r"\bnoi nau\b", r"\bnoi lau\b", r"\bnoi mi\b", r"\bnoi com\b"]),
+    ("stove", "Bếp điện / Bếp từ / Bếp hồng ngoại", [r"\bbep hong ngoai\b", r"\bbep tu\b", r"\bbep dien\b", r"\bbep gas\b"]),
+    ("blender", "Máy xay / Máy ép", [r"\bmay xay\b", r"\bmay ep\b", r"\bblender\b"]),
+    # Auto, Sports, Apparel, Food, Supplements, Music
+    ("motor_oil", "Dầu nhớt xe", [r"\bdau nhot\b", r"\bnhot xe\b", r"\bnhot motul\b", r"\bmotor oil\b"]),
+    ("helmet", "Mũ / Nón bảo hiểm", [r"\bmu bao hiem\b", r"\bnon bao hiem\b", r"\bhelmet\b"]),
+    ("tire_pump", "Bơm lốp", [r"\bbom lop\b", r"\bair compressor\b"]),
+    ("sneakers", "Giày thể thao / Giày", [r"\bgiay the thao\b", r"\bgiay chay bo\b", r"\bsneaker\b", r"\bgiay\b"]),
+    ("badminton_racket", "Vợt cầu lông", [r"\bvot cau long\b", r"\bbadminton\b"]),
+    ("guitar", "Đàn Guitar", [r"\bguitar\b", r"\bdan guitar\b"]),
+    ("coffee", "Cà phê", [r"\bca phe\b", r"\bcoffee\b"]),
+    ("tea", "Trà / Matcha", [r"\btra xanh\b", r"\bmatcha\b", r"\btra\b"]),
+    ("cooking_oil", "Dầu ăn", [r"\bdau an\b", r"\bcooking oil\b"]),
+    ("beer", "Bia", [r"\bbia\b", r"\bbeer\b"]),
+    ("milk_powder", "Sữa bột", [r"\bsua bot\b", r"\bsua ensure\b"]),
+    ("fresh_milk", "Sữa tươi", [r"\bsua tuoi\b"]),
+    ("whey", "Whey Protein", [r"\bwhey\b", r"\bprotein\b"]),
+    ("fish_oil", "Dầu cá / Omega 3", [r"\bdau ca\b", r"\bfish oil\b", r"\bomega\b"]),
+    # Accessories & Apparel
+    ("phone_case", "Ốp lưng điện thoại", [r"\bop lung\b", r"\bop dien thoai\b", r"\bphone case\b"]),
+    ("screen_protector", "Kính cường lực", [r"\bcuong luc\b", r"\bscreen protector\b"]),
+    ("charger_cable", "Cáp / Dây sạc / Dây nguồn", [r"\bcap sac\b", r"\bday sac\b", r"\bday nguon\b", r"\bhardwire kit\b", r"\bcharging cable\b"]),
+    ("charger_adapter", "Củ sạc / Bộ sạc", [r"\bcu sac\b", r"\bcoc sac\b", r"\bcharger adapter\b"]),
+    ("ink_toner", "Hộp mực / Mực in", [r"\bhop muc\b", r"\bmuc in\b", r"\btoner\b", r"\bcartridge\b"]),
+    ("filter_part", "Lõi lọc / Màng lọc thay thế", [r"\bloi loc\b", r"\bmang loc\b", r"\bfilter replacement\b"]),
+    ("hat", "Mũ / Nón", [r"\bmu noi\b", r"\bmu luoi trai\b", r"\bberet\b", r"\bcap\b"]),
+    ("jacket", "Áo khoác / Áo gió", [r"\bao khoac\b", r"\bao gio\b", r"\bcardigan\b", r"\bjacket\b", r"\bhoodie\b"]),
+    ("sandals", "Dép / Xăng đan", [r"\bxang dan\b", r"\bdep\b", r"\bsandal\b"]),
+    ("socks", "Tất / Vớ", [r"\bdoi tat\b", r"\btat dai\b", r"\bvo\b", r"\bsocks\b"]),
+    ("bag", "Túi xách / Balo", [r"\btui deo\b", r"\btui xach\b", r"\bbalo\b", r"\bbackpack\b"]),
 ]
 
-# Mutually exclusive formula / skin-type / ingredient variants (especially critical in skincare & cosmetics)
-FORMULA_VARIANTS: List[Tuple[str, str, List[str]]] = [
-    ("oily_skin", "Da dầu / Tạo bọt (Oily / Foaming)", [
-        r"\bda dầu\b", r"\boily skin\b", r"\bfoaming\b", r"\bkiềm dầu\b", r"\bcho da dầu\b",
-    ]),
-    ("dry_skin", "Da khô / Dưỡng ẩm sâu (Dry / Hydrating)", [
-        r"\bda khô\b", r"\bdry skin\b", r"\bhydrating\b", r"\brất khô\b", r"\bcho da khô\b",
-    ]),
-    ("acne_sa", "Trị mụn / Salicylic Acid (SA / BHA)", [
-        r"\bsa smoothing\b", r"\bsalicylic\b", r"\bblemish\b", r"\btrị mụn\b", r"\bgiảm mụn\b", r"\bda mụn\b",
-    ]),
-    ("retinol", "Retinol / Tái tạo", [r"\bretinol\b", r"\bresurfacing\b"]),
-    ("vit_c", "Vitamin C / Làm sáng", [r"\bvitamin c\b", r"\bniacinamide\b", r"\btrắng da\b"]),
-    # Lip balm sub-lines (Mediheal Pantenolips & similar multi-variant tubes)
-    ("var_healbalm", "Phiên bản Healbalm (tuýp đỏ/xanh)", [r"\bhealbalm\b"]),
-    ("var_healssence_coral", "Phiên bản Healssence Coral (cam)", [r"\bhealssence\s+coral\b", r"\bcoral\b"]),
-    ("var_healssence", "Phiên bản Healssence (tuýp hồng)", [r"\bhealssence\b(?!\s+coral)"]),
-    ("var_berry_pink", "Phiên bản Berry Pink", [r"\bberry\s+pink\b"]),
+# Accessory / consumable head indicators for domain-agnostic Accessory-vs-Main-Device conflict detection
+ACCESSORY_HEAD_PATTERNS: List[Tuple[str, str]] = [
+    (r"\b(?:day nguon|hardwire kit|cap sac|day sac|cu sac|bo sac)\b", "Dây nguồn / Cáp / Sạc phụ kiện"),
+    (r"\b(?:hop muc|muc in|toner|cartridge)\b", "Hộp mực / Vật tư tiêu hao"),
+    (r"\b(?:loi loc|mang loc|tam loc|bo loc thay the|filter replacement)\b", "Lõi lọc / Màng lọc thay thế"),
+    (r"\b(?:op lung|bao da|kinh cuong luc|mieng dan|vo bao ve|tui dung|bao dan)\b", "Ốp lưng / Bao bảo vệ / Phụ kiện"),
+    (r"\b(?:pin thay the|dau ban chai|luoi dao thay the|phu kien thay the|linh kien thay the)\b", "Linh kiện / Phụ kiện thay thế"),
+]
+TARGET_FOR_CLAUSE_RE = re.compile(
+    r"\b(?:dung cho|danh cho|thay the cho|tuong thich voi|cho may|cho camera|cho dien thoai|cho iphone|cho xiaomi|for)\b"
+)
+
+# Mutually exclusive formula, flavor, diet, switch, bean & sub-line variants (ASCII patterns)
+VARIANT_GROUPS: Dict[str, List[Tuple[str, str, List[str]]]] = {
+    "skincare_formula": [
+        ("oily_skin", "Da dầu / Tạo bọt (Oily / Foaming)", [r"\bda dau\b", r"\boily skin\b", r"\bfoaming\b", r"\bkiem dau\b"]),
+        ("dry_skin", "Da khô / Dưỡng ẩm sâu (Dry / Hydrating)", [r"\bda kho\b", r"\bdry skin\b", r"\bhydrating\b", r"\brat kho\b"]),
+        ("acne_sa", "Trị mụn / Salicylic Acid (SA / BHA)", [r"\bsa smoothing\b", r"\bsalicylic\b", r"\bblemesh\b", r"\bblemish\b", r"\btri mun\b", r"\bgiam mun\b", r"\bda mun\b"]),
+        ("retinol", "Retinol", [r"\bretinol\b", r"\bresurfacing\b"]),
+        ("vit_c", "Vitamin C / Niacinamide", [r"\bvitamin c\b", r"\bniacinamide\b", r"\btrang da\b"]),
+        ("var_healbalm", "Phiên bản Healbalm", [r"\bhealbalm\b"]),
+        ("var_healssence_coral", "Phiên bản Healssence Coral", [r"\bhealssence\s+coral\b", r"\bcoral\b"]),
+        ("var_healssence", "Phiên bản Healssence", [r"\bhealssence\b(?!\s+coral)"]),
+        ("var_berry_pink", "Phiên bản Berry Pink", [r"\bberry\s+pink\b"]),
+    ],
+    "flavor": [
+        ("vanilla", "Vị Vani (Vanilla)", [r"\bvani\b", r"\bvanilla\b"]),
+        ("chocolate", "Vị Socola (Chocolate)", [r"\bsocola\b", r"\bchocolate\b", r"\bcacao\b"]),
+        ("strawberry", "Vị Dâu (Strawberry)", [r"\bvi dau\b", r"\bhuong dau\b", r"\bstrawberry\b"]),
+        ("matcha_flv", "Vị Matcha / Trà xanh", [r"\bvi matcha\b", r"\bvi tra xanh\b"]),
+        ("banana", "Vị Chuối", [r"\bvi chuoi\b", r"\bbanana\b"]),
+    ],
+    "sugar_level": [
+        ("no_sugar", "Không đường", [r"\bkhong duong\b", r"\bsugar free\b", r"\bunsweetened\b"]),
+        ("low_sugar", "Ít đường", [r"\bit duong\b", r"\blow sugar\b"]),
+        ("sweetened", "Có đường", [r"\bco duong\b", r"\bsweetened\b"]),
+    ],
+    "coffee_bean": [
+        ("arabica", "Hạt Arabica", [r"\barabica\b"]),
+        ("robusta", "Hạt Robusta", [r"\brobusta\b"]),
+        ("culi", "Hạt Culi", [r"\bculi\b"]),
+    ],
+    "guitar_style": [
+        ("acoustic", "Guitar Acoustic", [r"\bacoustic\b"]),
+        ("classic", "Guitar Classic", [r"\bclassic\b"]),
+        ("electric", "Guitar Điện (Electric)", [r"\belectric guitar\b", r"\bguitar dien\b"]),
+    ],
+    "kb_switch": [
+        ("red_sw", "Red Switch", [r"\bred\s*switch\b"]),
+        ("blue_sw", "Blue Switch", [r"\bblue\s*switch\b"]),
+        ("brown_sw", "Brown Switch", [r"\bbrown\s*switch\b"]),
+    ],
+}
+
+# Universal hardware/product edition tiers
+EDITION_TIERS: List[Tuple[str, str, str]] = [
+    ("pro_max", "Pro Max", r"\bpro\s+max\b"),
+    ("ultra", "Ultra", r"\bultra\b"),
+    ("pro", "Pro", r"\bpro\b"),
+    ("plus", "Plus", r"\bplus\b"),
+    ("max", "Max", r"\bmax\b"),
+    ("compact", "Compact", r"\bcompact\b"),
+    ("mini", "Mini", r"\bmini\b"),
+    ("lite", "Lite", r"\blite\b"),
+    ("air", "Air", r"\bair\b"),
+    ("se", "SE", r"\bse\b"),
+    ("fe", "FE", r"\bfe\b"),
+    ("ti", "Ti", r"\bti\b"),
+]
+# Phrases where a tier keyword is part of the product name/category rather than an edition tier
+_TIER_FALSE_CONTEXT = [
+    (r"\bair\s+force\b", "air"),
+    (r"\bair\s+purifier\b", "air"),
+    (r"\bair\s+fryer\b", "air"),
+    (r"\bair\s+compressor\b", "air"),
+    (r"\bmacbook\s+air\b", ""),  # genuine tier!
+    (r"\bipad\s+air\b", ""),
+    (r"\bfreeship\s+max\b", "max"),
+    (r"\bfreeship\s+xtra\b", "xtra"),
 ]
 
 VARIANT_TAG_RE = re.compile(r"\[\s*phân loại\s*:\s*([^\]]+)\]", re.IGNORECASE)
 
-# Explicit color words in product titles
+# Diacritic-invariant color families (note: avoid matching "trắng đen" = monochrome printer as a color conflict)
 COLOR_FAMILIES: List[Tuple[str, str, List[str]]] = [
-    ("blue", "Xanh dương (Blue)", [r"\bxanh dương\b", r"\bxanh biển\b", r"\bnavy\b", r"\bblue\b"]),
-    ("green", "Xanh lá / Xanh ngọc (Green / Teal)", [r"\bxanh lá\b", r"\bxanh ngọc\b", r"\bxanh rêu\b", r"\bgreen\b", r"\bteal\b", r"\bmint\b"]),
-    ("red", "Đỏ (Red)", [r"\bmàu đỏ\b", r"\bđỏ đô\b", r"\bred\b"]),
-    ("black", "Đen (Black)", [r"\bmàu đen\b", r"\bvỏ đen\b", r"\bblack\b"]),
-    ("white", "Trắng (White)", [r"\bmàu trắng\b", r"\bwhite\b"]),
-    ("pink", "Hồng (Pink)", [r"\bmàu hồng\b", r"\bpink\b"]),
-    ("yellow", "Vàng (Yellow)", [r"\bmàu vàng\b", r"\byellow\b"]),
-    ("purple", "Tím (Purple)", [r"\bmàu tím\b", r"\bpurple\b"]),
-    ("brown", "Nâu (Brown)", [r"\bmàu nâu\b", r"\bbrown\b"]),
+    ("blue", "Xanh dương (Blue/Navy)", [r"\bxanh duong\b", r"\bxanh bien\b", r"\bxanh navy\b", r"\bnavy\b", r"\bblue\b"]),
+    ("green", "Xanh lá / Ngọc (Green/Teal)", [r"\bxanh la\b", r"\bxanh ngoc\b", r"\bxanh reu\b", r"\bgreen\b", r"\bteal\b", r"\bmint\b"]),
+    ("red", "Đỏ (Red)", [r"\bmau do\b", r"\bdo do\b", r"\bred\b(?!\s*switch)"]),
+    ("black", "Đen (Black/Graphite)", [r"\bmau den\b", r"\bvo den\b", r"\bden nham\b", r"\bgraphite\b", r"\bblack\b", r"\b(?:size|co|low|light)\s+\d*\s*den\b", r"\bden\s+(?:size|co)\b"]),
+    ("white", "Trắng (White)", [r"\bmau trang\b", r"\bwhite\b", r"\b(?:low|light|size|co)\s+trang\b", r"\btrang\s+(?:size|co)\b"]),
+    ("pink", "Hồng (Pink)", [r"\bmau hong\b", r"\bpink\b"]),
+    ("yellow", "Vàng (Yellow/Gold)", [r"\bmau vang\b", r"\byellow\b"]),
+    ("purple", "Tím (Purple)", [r"\bmau tim\b", r"\bpurple\b"]),
+    ("brown", "Nâu (Brown)", [r"\bmau nau\b", r"\bbrown\b(?!\s*switch)"]),
+    ("silver", "Bạc / Xám (Silver/Gray)", [r"\bmau bac\b", r"\bmau xam\b", r"\bgray\b", r"\bgrey\b"]),
 ]
 
-# Numeric spec regexes (normalized to canonical units)
+# Universal numeric spec patterns (ASCII normalized!)
 SPEC_PATTERNS: List[Tuple[str, str, str, float]] = [
     ("volume_ml", "Dung tích", r"\b(\d+(?:[.,]\d+)?)\s*(ml)\b", 1.0),
-    ("volume_ml", "Dung tích", r"\b(\d+(?:[.,]\d+)?)\s*(l|lít|lit)\b", 1000.0),
+    ("volume_ml", "Dung tích", r"\b(\d+(?:[.,]\d+)?)\s*(l|lit)\b", 1000.0),
+    ("volume_ml", "Dung tích", r"\b(\d+(?:[.,]\d+)?)\s*(?:fl\.?\s*oz)\b", 29.5735),
+    ("weight_g", "Khối lượng", r"\b(\d+(?:[.,]\d+)?)\s*(mg)\b", 0.001),
     ("weight_g", "Khối lượng", r"\b(\d+(?:[.,]\d+)?)\s*(g|gr|gam)\b", 1.0),
     ("weight_g", "Khối lượng", r"\b(\d+(?:[.,]\d+)?)\s*(kg)\b", 1000.0),
-    ("storage_gb", "Bộ nhớ", r"\b(\d+)\s*(gb)\b", 1.0),
-    ("storage_gb", "Bộ nhớ", r"\b(\d+)\s*(tb)\b", 1024.0),
-    ("power_w", "Công suất", r"\b(\d+)\s*(w)\b", 1.0),
+    ("weight_g", "Khối lượng", r"\b(\d+(?:[.,]\d+)?)\s*(lb|lbs)\b", 453.592),
+    ("storage_gb", "Bộ nhớ / RAM", r"\b(\d+)\s*(gb)\b", 1.0),
+    ("storage_gb", "Bộ nhớ / RAM", r"\b(\d+(?:[.,]\d+)?)\s*(tb)\b", 1024.0),
+    ("size_mm", "Kích thước", r"\b(\d+(?:[.,]\d+)?)\s*(mm)\b", 1.0),
+    ("size_mm", "Kích thước", r"\b(\d+(?:[.,]\d+)?)\s*(cm)\b", 10.0),
+    ("screen_inch", "Màn hình", r"\b(\d+(?:[.,]\d+)?)\s*(inch)\b", 1.0),
+    ("power_w", "Công suất", r"\b(\d+(?:[.,]\d+)?)\s*(w)\b", 1.0),
+    ("power_w", "Công suất", r"\b(\d+(?:[.,]\d+)?)\s*(kw)\b", 1000.0),
+    ("pack_count", "Số lượng / Quy cách", r"\b(?:thung|loc|hop|lo|set|combo|goi|pack|tui)?\s*(\d{1,4})\s*(lon|vien|mieng|cai|cuon|doi|pack|pcs|ct)\b", 1.0),
 ]
 
-# Model code pattern (e.g. SHD6011, ST20, S24, P20, D110) — requires letters+digits
-MODEL_CODE_RE = re.compile(r"\b([a-z]{1,4})[- ]?(\d{2,5}[a-z]?)\b")
-IGNORE_CODE_PREFIXES = {"ml", "kg", "cm", "mm", "gb", "tb", "hz", "mah", "spf", "pa", "uv", "hd", "ip", "v", "k", "x"}
+SHOE_SIZE_RE = re.compile(r"\b(?:size|co|sz)\s*[:\-]?\s*(\d{2}(?:\.5)?)\b")
+APPAREL_SIZE_RE = re.compile(r"\b(?:size|co|sz)\s*[:\-]?\s*(xxs|xs|s|m|l|xl|xxl|2xl|3xl)\b")
+
+# Universal alphanumeric model code patterns
+# Matches: SHD6011, RTX 4060, LBP 2900, FX-580VN X, WH-1000XM5, A500S, M139, K2, K8, F310, C40, HD9252/90, STH3010/70, X1504ZA
+_MODEL_COMPLEX_RE = re.compile(
+    r"\b([a-z]{1,6})[- ]?(\d{2,5}[a-z0-9]{0,5})(?:/\d{1,3})?\b"
+)
+_SHORT_MODEL_RE = re.compile(r"\b([a-z])(\d{1,2}[a-z]?)\b")
+_WORD_NUM_MODEL_RE = re.compile(r"\b(astrox|iphone|galaxy|pixel|watch|series|redmi note|motul|purifier|keychron)\s+([a-z]?\d{1,4}[a-z]{0,2})\b")
+
+IGNORE_CODE_PREFIXES = {
+    "ml", "kg", "cm", "mm", "gb", "tb", "hz", "mah", "spf", "pa", "uv", "hd", "ip",
+    "v", "k", "x", "w", "l", "g", "mg", "lb", "lbs", "oz", "gr", "gam", "lit", "kw",
+    "thang", "ngay", "don", "loai", "size", "co", "set", "hop", "goi", "lon", "vien",
+    "thung", "loc", "chai", "tui", "bo", "gen", "ddr", "gddr", "pcie", "usb", "bt",
+    "bh", "nam", "gio", "phut", "ms", "fps", "dpi", "rpm", "btu", "va", "db", "inch",
+    "wifi", "os", "win", "ram", "rom", "ssd", "hdd", "cpu", "gpu", "led", "lcd",
+}
+IGNORE_EXACT_CODES = {
+    "4G", "5G", "3G", "2K", "4K", "8K", "3D", "2D", "4T", "2T", "4U", "3U", "G5", "G4",
+    "M2", "10W40", "5W30", "10W30", "2280", "100", "24H", "12V", "24V", "220V", "30H",
+    "12A", "UP02", "V1", "V2", "V3",
+}
 
 
-def extract_text_attributes(title: str) -> Dict[str, Any]:
-    s = _norm(title)
-    if not s or len(s) < 4:
-        return {"empty": True, "types": [], "type_labels": {}, "variants": [], "variant_labels": {}, "colors": [], "color_labels": {}, "specs": {}, "models": {}}
+def _clean_promo_for_attr(ascii_s: str) -> str:
+    # Remove promo brackets except [Phan loai: ...] and [OCR: ...]
+    s = re.sub(r"\[(?!phan loai:|ocr:)[^\]]*\]", " ", ascii_s)
+    s = re.sub(r"\b(?:bao hanh|bh)\s+\d+\s*(?:thang|nam)\b", " ", s)
+    s = re.sub(r"\b(?:tra gop|giam gia|chinh hang|auth)\s*\d+\s*%?\b", " ", s)
+    s = re.sub(r"\b\d{1,3}\s*%\b", " ", s)
+    s = re.sub(r"\b(?:trang den)\b", " monochrome ", s)  # Avoid treating "máy in trắng đen" as color white/black!
+    return re.sub(r"\s+", " ", s).strip()
 
+
+def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
+    """Extract domain-agnostic structured attributes from product title (+ optional OCR text)."""
+    combined_raw = " ".join(x for x in [(title or "").strip(), (ocr_text or "").strip()] if x)
+    s_raw = _norm(combined_raw)
+    s_ascii_orig = _norm_ascii(combined_raw)
+    if not s_ascii_orig or len(s_ascii_orig) < 3:
+        return {
+            "empty": True,
+            "types": [],
+            "type_labels": {},
+            "variants": [],
+            "variant_labels": {},
+            "variant_groups": {},
+            "variant_tag": "",
+            "tiers": [],
+            "colors": [],
+            "color_labels": {},
+            "specs": {},
+            "sizes": {},
+            "models": {},
+            "all_models": [],
+            "accessory_head": "",
+            "has_for_clause": False,
+        }
+
+    s = _clean_promo_for_attr(s_ascii_orig)
+    s_nodash = re.sub(r"[-/]+", " ", s)
+    s_nodash = re.sub(r"\s+", " ", s_nodash).strip()
+
+    # 1. Accessory / Replacement-Part Head Detection
+    # Strip trailing free-gift clauses ("tặng bao đàn", "tặng kèm ốp lưng", "tặng dây sạc") so gifts never flip main product -> accessory!
+    s_no_gift = re.sub(r"\b(?:tang kem|tang|kem theo|qua tang)\b.*$", " ", s_nodash).strip()
+    for_match = TARGET_FOR_CLAUSE_RE.search(s_no_gift)
+    head_clause = s_no_gift[: for_match.start()].strip() if for_match else s_no_gift
+    # Restrict head search to leading 55% of title when no explicit "dùng cho/cho" clause is present
+    if not for_match:
+        h_words = head_clause.split()
+        head_check = " ".join(h_words[: max(4, int(len(h_words) * 0.60))])
+    else:
+        head_check = head_clause
+    accessory_head = ""
+    for pat, lbl in ACCESSORY_HEAD_PATTERNS:
+        if re.search(pat, head_check):
+            accessory_head = lbl
+            break
+
+    # 2. Primary Product Types (prefer head_clause if a "for/dùng cho" clause exists so "Hộp mực cho máy in" isn't typed as "Máy in"!)
+    type_search_text = head_clause if (for_match and len(head_clause) >= 4 and accessory_head) else s_no_gift
     types: List[str] = []
     type_labels: Dict[str, str] = {}
     for key, label, pats in PRODUCT_TYPES:
-        if any(re.search(p, s) for p in pats):
+        if any(re.search(p, type_search_text) for p in pats):
             types.append(key)
             type_labels[key] = label
 
+    # Refine hierarchical subtypes so specific subtype doesn't overlap generic parent
+    if ("lip_scrub" in types or "sleeping_mask" in types) and "lip_balm" in types:
+        types = [t for t in types if t != "lip_balm"]
+        type_labels.pop("lip_balm", None)
+    if "sleeping_mask" in types and "sheet_mask" in types:
+        types = [t for t in types if t != "sheet_mask"]
+        type_labels.pop("sheet_mask", None)
+    if "dashcam" in types and "camera" in types:
+        types = [t for t in types if t != "camera"]
+        type_labels.pop("camera", None)
+    if "robot_vacuum" in types and "vacuum" in types:
+        types = [t for t in types if t != "vacuum"]
+        type_labels.pop("vacuum", None)
+    if "helmet" in types and "hat" in types:
+        types = [t for t in types if t != "hat"]
+        type_labels.pop("hat", None)
+    if "air_fryer" in types and "pot" in types:
+        types = [t for t in types if t != "pot"]
+        type_labels.pop("pot", None)
+    if "ink_toner" in types and "printer" in types:
+        types = [t for t in types if t != "printer"]
+        type_labels.pop("printer", None)
+    if "filter_part" in types and "air_purifier" in types:
+        types = [t for t in types if t != "air_purifier"]
+        type_labels.pop("air_purifier", None)
+    if "charger_cable" in types and ("camera" in types or "dashcam" in types or "smartphone" in types):
+        for main_t in ("camera", "dashcam", "smartphone"):
+            if main_t in types:
+                types = [t for t in types if t != main_t]
+                type_labels.pop(main_t, None)
+
+    # 3. Variant Groups (skincare, flavors, sugar, coffee bean, guitar style, keyboard switch)
     variants: List[str] = []
     variant_labels: Dict[str, str] = {}
-    for key, label, pats in FORMULA_VARIANTS:
-        if any(re.search(p, s) for p in pats):
-            variants.append(key)
-            variant_labels[key] = label
+    variant_groups: Dict[str, List[str]] = {}
+    for gname, gitems in VARIANT_GROUPS.items():
+        for key, label, pats in gitems:
+            if any(re.search(p, s_nodash) for p in pats):
+                variants.append(key)
+                variant_labels[key] = label
+                variant_groups.setdefault(gname, []).append(key)
 
+    # 4. Product Edition Tiers (filtering out false-context phrases like "Air Force", "Air Purifier")
+    s_tier = s_nodash
+    for fpat, skip_kw in _TIER_FALSE_CONTEXT:
+        if skip_kw and re.search(fpat, s_tier):
+            s_tier = re.sub(fpat, " ", s_tier)
+    tiers: List[str] = []
+    if re.search(r"\bpro\s+max\b", s_tier):
+        tiers.append("pro_max")
+        s_tier = re.sub(r"\bpro\s+max\b", " ", s_tier)
+    for key, _, pat in EDITION_TIERS:
+        if key == "pro_max":
+            continue
+        if re.search(pat, s_tier):
+            tiers.append(key)
+
+    # 5. Colors (diacritic-invariant)
     colors: List[str] = []
     color_labels: Dict[str, str] = {}
     for key, label, pats in COLOR_FAMILIES:
-        if any(re.search(p, s) for p in pats):
+        if any(re.search(p, s_nodash) for p in pats):
             colors.append(key)
             color_labels[key] = label
 
+    # 6. Numeric Specs (with exact unit normalization)
     specs: Dict[str, Tuple[str, Set[float]]] = {}
     for spec_key, spec_label, pat, mult in SPEC_PATTERNS:
         vals: Set[float] = set()
-        for m in re.finditer(pat, s):
+        for m in re.finditer(pat, s_nodash):
             try:
                 v = float(m.group(1).replace(",", ".")) * mult
                 if v > 0:
-                    vals.add(round(v, 2))
+                    # Skip pack_count=1 if it's just "1 cái / 1 lon" unless explicit multi-pack
+                    if spec_key == "pack_count" and v <= 1.0:
+                        continue
+                    vals.add(round(v, 3))
             except ValueError:
                 continue
         if vals:
@@ -210,24 +419,52 @@ def extract_text_attributes(title: str) -> Dict[str, Any]:
             else:
                 specs[spec_key] = (spec_label, vals)
 
-    models: Dict[str, Set[str]] = {}
-    for m in MODEL_CODE_RE.finditer(s):
-        pref, num = m.group(1), m.group(2)
-        if pref in IGNORE_CODE_PREFIXES or len(pref + num) < 4:
-            continue
-        # Ignore dates/vouchers like 12/12 or 100k
-        if pref in {"thang", "ngay", "don", "loai", "size", "co", "set", "hop", "goi"}:
-            continue
-        models.setdefault(pref, set()).add(f"{pref.upper()}{num.upper()}")
+    # 7. Shoe & Apparel Sizes
+    sizes: Dict[str, Set[str]] = {}
+    for m in SHOE_SIZE_RE.finditer(s_nodash):
+        v = float(m.group(1))
+        if 15.0 <= v <= 52.0:
+            sizes.setdefault("size_shoe", set()).add(m.group(1))
+    for m in APPAREL_SIZE_RE.finditer(s_nodash):
+        sizes.setdefault("size_apparel", set()).add(m.group(1).upper())
 
-    # If a specific sub-function like LipScrub or Sleeping Mask is explicitly present,
-    # remove generic parent label 'lip_balm' so multi-variant listings don't falsely overlap!
-    if ("lip_scrub" in types or "sleeping_mask" in types) and "lip_balm" in types:
-        types = [t for t in types if t != "lip_balm"]
-        type_labels.pop("lip_balm", None)
-    if "sleeping_mask" in types and "sheet_mask" in types:
-        types = [t for t in types if t != "sheet_mask"]
-        type_labels.pop("sheet_mask", None)
+    # 8. Universal Alphanumeric Model Codes (collapse split codes, strip slash region suffix like /90)
+    models: Dict[str, Set[str]] = {}
+    # Special compound models like WH-1000XM5 or FX-580VN X
+    s_model = re.sub(r"\b([a-z]{1,4})-(\d{2,5}[a-z0-9]{0,5})\s+([a-z])\b", r"\1\2\3", s)
+    s_model = re.sub(r"\b([a-z]{1,4})-(\d{2,5}[a-z0-9]{0,5})\b", r"\1\2", s_model)
+    # Remove numeric specs (e.g., 473ml, 16gb, 1000w, 10w40) so they don't pollute model codes
+    s_model_clean = re.sub(r"\b\d+(?:[.,]\d+)?\s*(?:ml|lit|l|mg|gr|gam|g|kg|lb|lbs|oz|gb|tb|mm|cm|inch|kw|w|mah|hz|v|pa)\b", " ", s_model)
+    s_model_clean = re.sub(r"\b\d+w[-]?\d+\b", " ", s_model_clean)
+
+    for m in _MODEL_COMPLEX_RE.finditer(s_model_clean):
+        pref, num = m.group(1), m.group(2)
+        code = f"{pref.upper()}{num.upper()}"
+        if pref in IGNORE_CODE_PREFIXES or code in IGNORE_EXACT_CODES:
+            continue
+        if len(pref + num) < 3:
+            continue
+        # Normalize leading series codes like FX580VNX vs FX580VN -> keep canonical
+        models.setdefault(pref, set()).add(code)
+
+    # Short distinct model codes after brand/family words (e.g. "Keychron K2" vs "K8", "Astrox 77" vs "88D")
+    for m in _WORD_NUM_MODEL_RE.finditer(s_model_clean):
+        fam, num = m.group(1).replace(" ", "_"), m.group(2).upper()
+        if num in IGNORE_EXACT_CODES:
+            continue
+        models.setdefault(fam, set()).add(f"{fam.upper()}_{num}")
+
+    # Short 1-letter + 1-2 digit codes like K2, K8, S9, S24, M2 (skipping 4U/G5/5G/4G/2K/4K/4T)
+    for m in _SHORT_MODEL_RE.finditer(s_model_clean):
+        pref, num = m.group(1), m.group(2)
+        code = f"{pref.upper()}{num.upper()}"
+        if pref in IGNORE_CODE_PREFIXES or code in IGNORE_EXACT_CODES:
+            continue
+        # Only keep if preceded by a brand/model word (avoid stray "s 9" etc. except explicit joined token)
+        if re.search(rf"\b{re.escape(pref + num)}\b", s_model_clean):
+            models.setdefault(pref, set()).add(code)
+
+    all_models = sorted({c for vs in models.values() for c in vs})
 
     var_tag_m = VARIANT_TAG_RE.search(title or "")
     variant_tag = _norm(var_tag_m.group(1)) if var_tag_m else ""
@@ -238,11 +475,18 @@ def extract_text_attributes(title: str) -> Dict[str, Any]:
         "type_labels": type_labels,
         "variants": variants,
         "variant_labels": variant_labels,
+        "variant_groups": variant_groups,
         "variant_tag": variant_tag,
+        "tiers": sorted(set(tiers)),
         "colors": colors,
         "color_labels": color_labels,
         "specs": {k: (lbl, sorted(vs)) for k, (lbl, vs) in specs.items()},
+        "sizes": {k: sorted(vs) for k, vs in sizes.items()},
         "models": {k: sorted(vs) for k, vs in models.items()},
+        "all_models": all_models,
+        "accessory_head": accessory_head,
+        "has_for_clause": bool(for_match),
+        "word_count": len(s_nodash.split()),
     }
 
 
@@ -252,7 +496,6 @@ def extract_packaging_color_bands(img: Optional[Image.Image]) -> Dict[str, float
         return {}
     im = img.convert("RGB")
     w, h = im.size
-    # Focus on core product area (avoiding outer 14% marketplace sale frames)
     crop = im.crop((int(w * 0.12), int(h * 0.16), max(1, int(w * 0.88)), max(1, int(h * 0.88))))
     crop = crop.resize((128, 128), Image.Resampling.BILINEAR)
     hsv = np.asarray(crop.convert("HSV"), dtype=np.float32)
@@ -260,7 +503,6 @@ def extract_packaging_color_bands(img: Optional[Image.Image]) -> Dict[str, float
     S = hsv[:, :, 1] / 255.0
     V = hsv[:, :, 2] / 255.0
 
-    # Check if image is missing / gray placeholder
     if float(np.std(hsv[:, :, 2])) < 4.0:
         return {}
 
@@ -281,9 +523,7 @@ def match_sub_variant(
     variants_parent: List[str],
     title_single: str,
 ) -> Optional[Dict[str, str]]:
-    """If a multi-option listing (e.g. Mediheal 6-in-1 with ['Healbalm', 'LipScrub', ...])
-    is compared against a single-SKU listing ('Tẩy Tế Bào Chết Môi Mediheal Pantenolips Scrub'),
-    check whether one of the parent's selectable options matches the single SKU."""
+    """Resolve whether a multi-option listing contains a sub-variant matching a single-SKU listing."""
     if not variants_parent:
         return None
     a_single = extract_text_attributes(title_single)
@@ -291,7 +531,7 @@ def match_sub_variant(
         return None
     single_types = set(a_single["types"])
     single_vars = set(a_single["variants"])
-    single_norm = _norm(title_single)
+    single_norm = _norm_ascii(title_single)
 
     best_var: Optional[str] = None
     best_score = 0
@@ -302,17 +542,14 @@ def match_sub_variant(
         av = extract_text_attributes(f"{title_parent} [Phân loại: {v_clean}]")
         v_types = set(av["types"])
         v_vars = set(av["variants"])
-        v_norm = _norm(v_clean)
+        v_norm = _norm_ascii(v_clean)
 
         score = 0
-        # Exact sub-type match (e.g. LipScrub -> lip_scrub matches Tẩy tế bào chết môi Scrub -> lip_scrub)
         if single_types and (single_types & v_types):
             score += 4
-        # Exact sub-variant line match (e.g. Healbalm, Healssence Coral, Berry Pink)
         if single_vars and (single_vars & v_vars):
             score += 3
-        # Direct token overlap between option label and single title (ignoring generic words like "mới", "bao bì cũ")
-        v_tokens = [w for w in v_norm.split() if len(w) >= 3 and w not in {"mới", "moi", "bao", "bì", "cũ", "cu", "bản", "ban", "loại"}]
+        v_tokens = [w for w in v_norm.split() if len(w) >= 3 and w not in {"moi", "bao", "bi", "cu", "ban", "loai"}]
         if v_tokens and any(tok in single_norm for tok in v_tokens):
             score += 2
         if score > best_score:
@@ -327,6 +564,44 @@ def match_sub_variant(
     return None
 
 
+def _specs_conflict(vals_a: List[float], vals_b: List[float], tol: float = 0.10) -> bool:
+    """Compare numeric spec sets cleanly, including multi-value specs like RAM+SSD (16GB+512GB vs 8GB+512GB)."""
+    if not vals_a or not vals_b:
+        return False
+
+    def _close(x: float, y: float) -> bool:
+        return abs(x - y) / max(x, y, 1e-6) <= tol
+
+    # When both sides specify multiple distinct values of the same unit (e.g., RAM + Storage: [8, 512] vs [16, 512]),
+    # EVERY value in the smaller set must find a close match in the larger set!
+    if len(vals_a) >= 2 and len(vals_b) >= 2:
+        shorter, longer = (vals_a, vals_b) if len(vals_a) <= len(vals_b) else (vals_b, vals_a)
+        for v in shorter:
+            if not any(_close(v, u) for u in longer):
+                return True
+        return False
+
+    # Single value vs single/multi value: conflict if NO value overlaps within tolerance
+    return not any(_close(va, vb) for va in vals_a for vb in vals_b)
+
+
+def _model_sets_overlap(ma: Set[str], mb: Set[str]) -> bool:
+    if ma & mb:
+        return True
+    # Allow prefix/substring match for slight seller suffix differences (e.g., FX580VN vs FX580VNX, HD9252 vs HD925290)
+    # ONLY if numeric portion is identical!
+    def _digits(code: str) -> str:
+        return "".join(re.findall(r"\d+", code))
+
+    for a in ma:
+        da = _digits(a)
+        for b in mb:
+            db = _digits(b)
+            if da and da == db and (a.startswith(b) or b.startswith(a)):
+                return True
+    return False
+
+
 def verify_sku_consistency(
     title_a: str,
     title_b: str,
@@ -335,14 +610,10 @@ def verify_sku_consistency(
     cos_txt: Optional[float] = None,
     variants_a: Optional[List[str]] = None,
     variants_b: Optional[List[str]] = None,
+    ocr_a: str = "",
+    ocr_b: str = "",
 ) -> Dict[str, Any]:
-    """Compare fine-grained SKU attributes & packaging color signals between Product A and Product B.
-
-    Supports parent–variant listings: when one side is a multi-option listing (with selectable
-    variants like Mediheal's 8 options) and the other is a single-SKU listing, automatically checks
-    whether any available sub-variant matches before raising a product-type conflict.
-    """
-    # Check Parent–Variant sub-SKU resolution first (only if user didn't already lock a conflicting [Phân loại:])
+    """Domain-agnostic fine-grained SKU consistency & conflict verifier (with optional OCR fusion)."""
     matched_variant: Optional[Dict[str, str]] = None
     eff_title_a = title_a
     eff_title_b = title_b
@@ -358,8 +629,8 @@ def verify_sku_consistency(
             matched_variant = {"side": "B", **mv}
             eff_title_b = f"{title_b} [Phân loại: {mv['variant']}]"
 
-    aa = extract_text_attributes(eff_title_a)
-    ab = extract_text_attributes(eff_title_b)
+    aa = extract_text_attributes(eff_title_a, ocr_text=ocr_a)
+    ab = extract_text_attributes(eff_title_b, ocr_text=ocr_b)
 
     conflicts: List[Dict[str, str]] = []
     matches: List[str] = []
@@ -367,9 +638,19 @@ def verify_sku_consistency(
     if matched_variant:
         matches.append(f"Khớp phân loại con (phía {matched_variant['side']}): {matched_variant['variant']}")
 
-    # Only compare text attributes when BOTH titles are present (noise-safe for missing-text mode!)
     if not aa["empty"] and not ab["empty"]:
-        # 1. Primary Product Type / Function Contradiction (e.g. Lotion vs Cleanser, Shampoo vs Conditioner)
+        # 0. Accessory / Replacement Part vs Main Product Asymmetry (cross-domain!)
+        acc_a, acc_b = aa["accessory_head"], ab["accessory_head"]
+        if bool(acc_a) != bool(acc_b):
+            conflicts.append({
+                "code": "accessory_vs_main",
+                "severity": "high",
+                "title": "Phụ kiện / Linh kiện thay thế ≠ Sản phẩm chính",
+                "detail": f"A: {acc_a or 'Sản phẩm chính'} ≠ B: {acc_b or 'Sản phẩm chính'}",
+            })
+            penalty = max(penalty, 0.88)
+
+        # 1. Primary Product Type Contradiction
         set_ta, set_tb = set(aa["types"]), set(ab["types"])
         if set_ta and set_tb:
             overlap = set_ta & set_tb
@@ -387,20 +668,22 @@ def verify_sku_consistency(
                 lbl = aa["type_labels"][next(iter(overlap))]
                 matches.append(f"Cùng nhóm: {lbl}")
 
-        # 2. Formula / Skin-type / Active-ingredient Variant Contradiction (Oily vs Dry, SA vs Moisturizing)
-        set_va, set_vb = set(aa["variants"]), set(ab["variants"])
-        if set_va and set_vb and not (set_va & set_vb):
-            lbl_a = aa["variant_labels"][aa["variants"][0]]
-            lbl_b = ab["variant_labels"][ab["variants"][0]]
-            conflicts.append({
-                "code": "formula_variant",
-                "severity": "high",
-                "title": "Khác công thức / loại da / thành phần",
-                "detail": f"A: {lbl_a} ≠ B: {lbl_b}",
-            })
-            penalty = max(penalty, 0.78)
+        # 2. Mutually Exclusive Variant Contradiction within the SAME variant group (formula, flavor, sugar, bean, style, switch)
+        for gname in set(aa["variant_groups"].keys()) & set(ab["variant_groups"].keys()):
+            va_set = set(aa["variant_groups"][gname])
+            vb_set = set(ab["variant_groups"][gname])
+            if va_set and vb_set and not (va_set & vb_set):
+                lbl_a = aa["variant_labels"][aa["variant_groups"][gname][0]]
+                lbl_b = ab["variant_labels"][ab["variant_groups"][gname][0]]
+                conflicts.append({
+                    "code": f"variant_{gname}",
+                    "severity": "high",
+                    "title": "Khác phiên bản / hương vị / công thức",
+                    "detail": f"A: {lbl_a} ≠ B: {lbl_b}",
+                })
+                penalty = max(penalty, 0.82)
 
-        # 2b. Explicit Shopee/Lazada Selected Variant Tag Contradiction ([Phân loại: X] vs [Phân loại: Y])
+        # 2b. Explicit Selected Variant Tag Contradiction ([Phân loại: X] vs [Phân loại: Y])
         vta, vtb = aa.get("variant_tag", ""), ab.get("variant_tag", "")
         if vta and vtb and vta != vtb and (vta not in vtb and vtb not in vta):
             conflicts.append({
@@ -411,15 +694,36 @@ def verify_sku_consistency(
             })
             penalty = max(penalty, 0.80)
 
-        # 3. Numeric Specs (Volume ml/L, Weight g/kg, Storage GB/TB, Power W)
+        # 2c. Universal Product Edition / Tier Contradiction (e.g. iPhone 15 vs 15 Pro, S24 vs S24 Ultra, 4 Compact vs 4 Pro)
+        ti_a, ti_b = set(aa["tiers"]), set(ab["tiers"])
+        if ti_a != ti_b:
+            if ti_a and ti_b and not (ti_a & ti_b):
+                conflicts.append({
+                    "code": "edition_tier",
+                    "severity": "high",
+                    "title": "Khác phân khúc / phiên bản (Edition Tier)",
+                    "detail": f"A: {', '.join(sorted(ti_a)).upper()} ≠ B: {', '.join(sorted(ti_b)).upper()}",
+                })
+                penalty = max(penalty, 0.82)
+            elif (ti_a ^ ti_b) and not (ti_a & ti_b) and aa["word_count"] >= 4 and ab["word_count"] >= 4:
+                # Asymmetric tier when ONE side has no tier (e.g. "iPhone 15 128GB" vs "iPhone 15 Pro 128GB", "S24 5G" vs "S24 Ultra 5G").
+                # Exclude generic descriptive words like "mini" when a specific exact model code already matches both sides!
+                major_tiers = {"pro", "pro_max", "ultra", "plus", "max", "compact", "se", "fe", "ti"}
+                diff_major = (ti_a ^ ti_b) & major_tiers
+                if diff_major:
+                    conflicts.append({
+                        "code": "edition_tier_asymmetric",
+                        "severity": "high",
+                        "title": "Khác phiên bản chuẩn vs nâng cấp (Tier)",
+                        "detail": f"A: {', '.join(sorted(ti_a)).upper() or 'Bản tiêu chuẩn'} ≠ B: {', '.join(sorted(ti_b)).upper() or 'Bản tiêu chuẩn'}",
+                    })
+                    penalty = max(penalty, 0.80)
+
+        # 3. Universal Numeric Specs (with multi-value RAM+SSD disambiguation!)
         for sk in set(aa["specs"].keys()) & set(ab["specs"].keys()):
             lbl, vals_a = aa["specs"][sk]
             _, vals_b = ab["specs"][sk]
-            # Check if any value overlaps within 10%
-            overlapped = any(
-                abs(va - vb) / max(va, vb, 1e-6) <= 0.10 for va in vals_a for vb in vals_b
-            )
-            if not overlapped:
+            if _specs_conflict(vals_a, vals_b, tol=0.10):
                 va_str = ", ".join(f"{v:g}" for v in vals_a)
                 vb_str = ", ".join(f"{v:g}" for v in vals_b)
                 unit = sk.split("_")[-1].upper()
@@ -429,22 +733,58 @@ def verify_sku_consistency(
                     "title": f"Khác {lbl.lower()}",
                     "detail": f"A: {va_str} {unit} ≠ B: {vb_str} {unit}",
                 })
-                penalty = max(penalty, 0.72)
+                penalty = max(penalty, 0.82)
             else:
                 unit = sk.split("_")[-1].upper()
-                matches.append(f"Cùng {lbl.lower()}: {vals_a[0]:g} {unit}")
+                matches.append(f"Cùng {lbl.lower()}: {', '.join(f'{v:g}' for v in vals_a)} {unit}")
 
-        # 4. Same-prefix Model Code Contradiction (e.g. SHD6011 vs SHD6860, ST20 vs ST28)
+        # 3b. Shoe & Apparel Size Contradiction
+        for sz_k, sz_lbl in [("size_shoe", "cỡ giày"), ("size_apparel", "kích cỡ áo/mũ")]:
+            sa = set(aa["sizes"].get(sz_k, []))
+            sb = set(ab["sizes"].get(sz_k, []))
+            if sa and sb and not (sa & sb):
+                conflicts.append({
+                    "code": sz_k,
+                    "severity": "high",
+                    "title": f"Khác {sz_lbl}",
+                    "detail": f"A: Size {', '.join(sorted(sa))} ≠ B: Size {', '.join(sorted(sb))}",
+                })
+                penalty = max(penalty, 0.82)
+            elif sa and sb and (sa & sb):
+                matches.append(f"Cùng {sz_lbl}: Size {next(iter(sa & sb))}")
+
+        # 4. Universal Model Code Contradiction (same prefix OR disjoint model codes under same product type)
+        model_conflict_added = False
         for pref in set(aa["models"].keys()) & set(ab["models"].keys()):
             ma, mb = set(aa["models"][pref]), set(ab["models"][pref])
-            if not (ma & mb):
+            if not _model_sets_overlap(ma, mb):
                 conflicts.append({
                     "code": "model_code",
                     "severity": "high",
                     "title": "Khác mã model / phân loại SKU",
                     "detail": f"A: {', '.join(sorted(ma))} ≠ B: {', '.join(sorted(mb))}",
                 })
-                penalty = max(penalty, 0.80)
+                penalty = max(penalty, 0.85)
+                model_conflict_added = True
+            else:
+                matches.append(f"Khớp mã model: {', '.join(sorted(ma & mb) or sorted(ma)[:1])}")
+
+        # Cross-prefix model code contradiction when both share the same product type (e.g. Yamaha F310 vs C40)
+        if not model_conflict_added and (set_ta & set_tb):
+            all_ma, all_mb = set(aa["all_models"]), set(ab["all_models"])
+            # Filter out compound family duplicates
+            core_ma = {c for c in all_ma if "_" not in c}
+            core_mb = {c for c in all_mb if "_" not in c}
+            if core_ma and core_mb and not _model_sets_overlap(core_ma, core_mb):
+                # Only trigger if titles don't share another strong model identifier
+                if not _model_sets_overlap(all_ma, all_mb):
+                    conflicts.append({
+                        "code": "model_code_cross",
+                        "severity": "high",
+                        "title": "Khác mã dòng sản phẩm (Model Code)",
+                        "detail": f"A: {', '.join(sorted(core_ma)[:2])} ≠ B: {', '.join(sorted(core_mb)[:2])}",
+                    })
+                    penalty = max(penalty, 0.80)
 
         # 5. Explicit Color Keyword Contradiction
         set_ca, set_cb = set(aa["colors"]), set(ab["colors"])
@@ -457,23 +797,47 @@ def verify_sku_consistency(
                 "title": "Khác màu sắc ghi trong tiêu đề",
                 "detail": f"A: {lbl_a} ≠ B: {lbl_b}",
             })
-            penalty = max(penalty, 0.65)
+            penalty = max(penalty, 0.72)
 
-    # 6. Packaging Chromatic Band Cue (detects distinct green/teal vs non-green bottle accent!)
+    # 6. Universal Multi-Band Packaging Chromatic Divergence (all 5 HSV color bands, not just green_teal!)
     color_note = ""
     bands_a = extract_packaging_color_bands(img_a)
     bands_b = extract_packaging_color_bands(img_b)
     if bands_a and bands_b:
-        ga, gb = bands_a.get("green_teal", 0.0), bands_b.get("green_teal", 0.0)
-        # Significant teal/green accent present on one bottle (>=2.5%) and nearly absent on the other (<1.0%)
-        if (gb >= 0.025 and ga <= 0.010 and gb / max(ga, 0.001) >= 5.0) or (
-            ga >= 0.025 and gb <= 0.010 and ga / max(gb, 0.001) >= 5.0
-        ):
+        band_labels = {
+            "red_orange": "đỏ/cam",
+            "yellow": "vàng",
+            "green_teal": "xanh lá/ngọc",
+            "blue": "xanh dương",
+            "purple_pink": "tím/hồng",
+        }
+        strongest_band = ""
+        strongest_ratio = 0.0
+        va_best, vb_best = 0.0, 0.0
+        for bkey in band_labels:
+            va = bands_a.get(bkey, 0.0)
+            vb = bands_b.get(bkey, 0.0)
+            hi, lo = max(va, vb), min(va, vb)
+            if hi >= 0.035 and lo <= 0.010 and (hi / max(lo, 0.001)) >= 5.0:
+                ratio = hi / max(lo, 0.001)
+                if ratio > strongest_ratio:
+                    strongest_ratio = ratio
+                    strongest_band = bkey
+                    va_best, vb_best = va, vb
+        # Also preserve original high-sensitivity green_teal check (>=2.5% vs <=1.0%)
+        if not strongest_band:
+            ga, gb = bands_a.get("green_teal", 0.0), bands_b.get("green_teal", 0.0)
+            if (gb >= 0.025 and ga <= 0.010 and gb / max(ga, 0.001) >= 5.0) or (
+                ga >= 0.025 and gb <= 0.010 and ga / max(gb, 0.001) >= 5.0
+            ):
+                strongest_band = "green_teal"
+                va_best, vb_best = ga, gb
+
+        if strongest_band:
             color_note = (
-                f"Phát hiện chênh lệch mảng màu xanh lá/ngọc trên bao bì "
-                f"(A: {ga*100:.1f}% vs B: {gb*100:.1f}%)"
+                f"Phát hiện chênh lệch mảng màu {band_labels[strongest_band]} trên bao bì "
+                f"(A: {va_best*100:.1f}% vs B: {vb_best*100:.1f}%)"
             )
-            # When combined with low text cosine OR an existing text attribute conflict, reinforce!
             if conflicts or (cos_txt is not None and cos_txt < 0.55 and not aa["empty"] and not ab["empty"]):
                 conflicts.append({
                     "code": "packaging_color",
@@ -498,9 +862,8 @@ def verify_sku_consistency(
 
 
 def apply_sku_calibration(neural_prob: float, audit: Dict[str, Any]) -> float:
-    """Combine neural NAM-PM probability with Stage 3 fine-grained SKU contradiction audit."""
+    """Combine neural probability with Stage 3 domain-agnostic SKU conflict audit."""
     if not audit.get("has_conflict"):
         return float(neural_prob)
     pen = float(audit.get("penalty", 0.0))
-    # Dampen smoothly while preserving relative ranking: e.g. 0.99 * (1 - 0.86) = 0.138
     return round(float(neural_prob) * (1.0 - pen), 4)

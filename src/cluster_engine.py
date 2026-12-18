@@ -188,12 +188,27 @@ def run_multimodal_clustering(
             "rows_for_export": [],
         }
 
-    # 1. Batch-encode images, centered Vietnamese texts, and 12 quality cues on GPU
+    # 1. Batch-encode images, text embeddings, and 12 quality cues
+    # Keep missing titles genuinely flagged as missing in q_txt so QCA-Gate shifts weight to visuals!
     imgs = [r["pil_img"] for r in records]
     txts = [r["title"] for r in records]
+    ocr_txts = [""] * n
+    if getattr(engine, "ocr", None) is not None:
+        for i in range(n):
+            # Extract OCR strictly as auxiliary Stage-3 verification for vague short non-empty titles (<24 chars)
+            t_cur = (txts[i] or "").strip()
+            if 0 < len(t_cur) < 24 and compute_image_quality_cues(imgs[i])[0] < 0.5:
+                ocr_txts[i] = engine.ocr.extract_text(imgs[i], filter_promo=True)["clean_text"]
+
     e_img = engine.extractor.encode_images(imgs, batch_size=32).astype(np.float32)
+    q_img = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
+    # Zero out missing-image embeddings so missing placeholders never produce fake visual similarity
+    for i in range(n):
+        if q_img[i, 0] > 0.5:
+            e_img[i] = 0.0
+
     if engine.multi_txt is not None:
-        raw_t = np.zeros((n, e_img.shape[1]), dtype=np.float32)
+        e_txt_raw = np.zeros((n, e_img.shape[1]), dtype=np.float32)
         non_empty_idx = [i for i, t in enumerate(txts) if (t or "").strip()]
         if non_empty_idx:
             enc_t = engine.multi_txt.encode(
@@ -202,12 +217,13 @@ def run_multimodal_clustering(
                 normalize_embeddings=True,
                 convert_to_numpy=True,
             ).astype(np.float32)
-            raw_t[non_empty_idx] = engine._center_txt(enc_t)
-        e_txt = raw_t
+            e_txt_raw[non_empty_idx] = enc_t
+        e_txt = e_txt_raw if getattr(engine, "use_v2", False) else engine._center_txt(e_txt_raw)
+        e_txt_naive = engine._center_txt_naive(e_txt_raw) if hasattr(engine, "_center_txt_naive") else e_txt
     else:
         e_txt = engine.extractor.encode_texts(txts, batch_size=64).astype(np.float32)
+        e_txt_naive = e_txt
 
-    q_img = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
     q_txt = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
     t_enc = (time.perf_counter() - t0) * 1000.0
 
@@ -239,11 +255,10 @@ def run_multimodal_clustering(
     cand_pairs = sorted(cand_pairs_set)
     t_block = (time.perf_counter() - t1) * 1000.0
 
-    # 3. Stage 2 Batched GPU NAM-PM + Naive Fusion scoring on all candidate edges
+    # 3. Stage 2 Batched GPU NAM-PM v2 (+ Cross-Encoder) & Naive Fusion scoring on all candidate edges
     t2 = time.perf_counter()
     M = len(cand_pairs)
-    # Graph clustering requires slightly higher edge precision to prevent transitive cluster merges
-    th_nam = float(threshold_override) if threshold_override is not None else max(0.60, float(engine.nampm_th))
+    th_nam = float(threshold_override) if threshold_override is not None else max(0.48 if getattr(engine, "use_v2", False) else 0.60, float(engine.nampm_th))
     th_naive = max(0.60, float(engine.naive_th))
 
     nam_edges: List[Tuple[int, int, float, bool]] = []
@@ -254,6 +269,25 @@ def run_multimodal_clustering(
     if M > 0:
         u_idx = np.array([p[0] for p in cand_pairs], dtype=np.int64)
         v_idx = np.array([p[1] for p in cand_pairs], dtype=np.int64)
+
+        # Compute Multilingual Cross-Encoder + lexical alignment features for all candidate edges when v2 is active
+        cf_all = None
+        if getattr(engine, "use_v2", False) and getattr(engine, "reranker", None) is not None:
+            pair_text_list = [(txts[u], txts[v]) for u, v in cand_pairs]
+            ce_dicts = engine.reranker.score_pairs(pair_text_list, batch_size=64, symmetric=True)
+            cf_all = np.stack(
+                [
+                    np.array(
+                        [
+                            c["ce_prob"], c["tok_jaccard"], c["tok_containment"],
+                            c["char_ngram_dice"], c["alnum_overlap"], c["alnum_conflict_ratio"],
+                        ],
+                        dtype=np.float32,
+                    )
+                    for c in ce_dicts
+                ],
+                axis=0,
+            )
 
         p_nam_list, g_img_list, g_txt_list, g_cross_list, p_naive_list = [], [], [], [], []
         for s in range(0, M, 256):
@@ -267,13 +301,20 @@ def run_multimodal_clustering(
             qt1 = torch.from_numpy(engine._scale_q_txt(q_txt[us])).to(engine.device)
             qt2 = torch.from_numpy(engine._scale_q_txt(q_txt[vs])).to(engine.device)
 
-            o_nam = engine.nampm_model(ei1, ei2, et1, et2, qi1, qi2, qt1, qt2)
-            p_nam_list.append(torch.sigmoid(o_nam["logit"]).cpu().numpy())
+            if getattr(engine, "use_v2", False) and cf_all is not None:
+                cf_t = torch.from_numpy(cf_all[s : s + 256]).to(engine.device)
+                o_nam = engine.nampm_model(ei1, ei2, et1, et2, qi1, qi2, qt1, qt2, cf_t)
+                p_nam_list.append(o_nam["prob"].cpu().numpy())
+            else:
+                o_nam = engine.nampm_model(ei1, ei2, et1, et2, qi1, qi2, qt1, qt2)
+                p_nam_list.append(torch.sigmoid(o_nam["logit"]).cpu().numpy())
             g_img_list.append(o_nam["g_img"].cpu().numpy())
             g_txt_list.append(o_nam["g_txt"].cpu().numpy())
             g_cross_list.append(o_nam["g_cross"].cpu().numpy())
 
-            o_nv = engine.naive_model(ei1, ei2, et1, et2)
+            et1_nv = torch.from_numpy(e_txt_naive[us]).to(engine.device)
+            et2_nv = torch.from_numpy(e_txt_naive[vs]).to(engine.device)
+            o_nv = engine.naive_model(ei1, ei2, et1_nv, et2_nv)
             p_naive_list.append(torch.sigmoid(o_nv["logit"]).cpu().numpy())
 
         p_nam_arr = np.concatenate(p_nam_list)
@@ -314,6 +355,8 @@ def run_multimodal_clustering(
                     cos_txt=ct,
                     variants_a=records[u].get("variants") or None,
                     variants_b=records[v].get("variants") or None,
+                    ocr_a=ocr_txts[u],
+                    ocr_b=ocr_txts[v],
                 )
                 has_conf = bool(aud["has_conflict"])
                 if aud.get("matched_variant") and not has_conf and (ci >= 0.50 or q_img[u, 0] > 0.5 or q_img[v, 0] > 0.5) and ct >= 0.40:

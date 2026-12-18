@@ -15,10 +15,11 @@ from __future__ import annotations
 import math
 import random
 import re
-from typing import Dict, List, Tuple
+import unicodedata
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
 
 SPAM_KEYWORDS = [
     # English e-commerce SEO spam
@@ -57,6 +58,27 @@ SPAM_KEYWORDS = [
     "hoàn xu",
     "hoan xu",
     "quà tặng",
+    "qua tang",
+    "giá sốc",
+    "gia soc",
+    "rẻ vô địch",
+    "re vo dich",
+    "freeship max",
+    "voucher xtra",
+    "deal hời",
+    "deal hoi",
+    "săn sale",
+    "san sale",
+    "tặng kèm",
+    "tang kem",
+    "nhập khẩu",
+    "nhap khau",
+    "bảo hành 12 tháng",
+    "freeship toàn quốc",
+    "cam kết chính hãng",
+    "auth 100%",
+    "fullbox",
+    "ship nhanh",
 ]
 
 VN_SPAM_KEYWORDS = [
@@ -70,6 +92,35 @@ VN_SPAM_KEYWORDS = [
     "giảm giá 50%",
     "flash sale hôm nay",
     "mall uy tín",
+    "rẻ vô địch",
+    "voucher xtra",
+    "cam kết auth 100%",
+    "freeship toàn quốc",
+    "tặng kèm quà",
+    "deal hời giá sốc",
+    "săn sale 12.12",
+    "ship nhanh 2h",
+    "hàng sẵn kho hcm",
+    "bảo hành chính hãng",
+]
+
+VN_SYNONYM_SWAPS: List[Tuple[str, str]] = [
+    ("sữa rửa mặt", "srm"),
+    ("kem chống nắng", "kcn"),
+    ("tẩy tế bào chết", "tẩy da chết"),
+    ("nước tẩy trang", "tẩy trang"),
+    ("nồi chiên không dầu", "nckd"),
+    ("tai nghe không dây", "tai nghe bluetooth"),
+    ("chính hãng", "auth"),
+    ("bộ nhớ", "dung lượng"),
+    ("dung tích", "chai"),
+    ("màu đen", "đen"),
+    ("màu trắng", "trắng"),
+    ("màu xanh dương", "xanh dương"),
+    ("điện thoại", "smartphone"),
+    ("máy tính xách tay", "laptop"),
+    ("giày thể thao", "sneaker"),
+    ("phiên bản", "bản"),
 ]
 
 BANNER_TEXTS = [
@@ -79,7 +130,18 @@ BANNER_TEXTS = [
     "HOT DEAL 99K",
     "MALL 100% AUTH",
     "SIÊU SALE HÔM NAY",
+    "VOUCHER XTRA",
+    "RẺ VÔ ĐỊCH",
+    "MUA 1 TẶNG 1",
+    "HOÀN XU 20%",
 ]
+
+
+def strip_vn_diacritics(text: str) -> str:
+    """Convert Vietnamese accented text into ASCII-like unaccented form (handling đ/Đ)."""
+    s = (text or "").replace("đ", "d").replace("Đ", "D")
+    nfd = unicodedata.normalize("NFD", s)
+    return "".join(ch for ch in nfd if unicodedata.category(ch) != "Mn")
 
 
 def _ensure_rgb(img: Image.Image) -> Image.Image:
@@ -164,6 +226,34 @@ def make_missing_image(size: Tuple[int, int] = (224, 224)) -> Image.Image:
     return Image.new("RGB", size, color=(128, 128, 128))
 
 
+def add_realistic_crop_and_jitter(img: Image.Image, rng: random.Random, severity: float = 0.8) -> Image.Image:
+    """Simulate real seller photo variations: off-center crop/zoom, aspect shift, lighting/color jitter."""
+    out = _ensure_rgb(img).copy()
+    w, h = out.size
+    if w >= 24 and h >= 24:
+        # Realistic crop keeping 58%..88% of each dimension depending on severity
+        keep_frac = max(0.52, min(0.92, 0.90 - 0.32 * severity + rng.uniform(-0.06, 0.06)))
+        cw = max(16, int(w * keep_frac))
+        ch = max(16, int(h * keep_frac))
+        x0 = rng.randint(0, max(0, w - cw))
+        y0 = rng.randint(0, max(0, h - ch))
+        out = out.crop((x0, y0, x0 + cw, y0 + ch)).resize((w, h), Image.Resampling.BICUBIC)
+
+    # Subtle real-world camera lighting/contrast/saturation shifts
+    bright = 1.0 + rng.uniform(-0.22, 0.22) * severity
+    contrast = 1.0 + rng.uniform(-0.20, 0.22) * severity
+    color = 1.0 + rng.uniform(-0.18, 0.18) * severity
+    out = ImageEnhance.Brightness(out).enhance(max(0.55, bright))
+    out = ImageEnhance.Contrast(out).enhance(max(0.55, contrast))
+    out = ImageEnhance.Color(out).enhance(max(0.60, color))
+
+    # Occasional slight rotation (phone handheld tilt -7..+7 deg)
+    if rng.random() < 0.45:
+        angle = rng.uniform(-7.0, 7.0) * severity
+        out = out.rotate(angle, resample=Image.Resampling.BICUBIC, fillcolor=(245, 245, 245))
+    return out
+
+
 def corrupt_image(
     img: Image.Image,
     rng: random.Random,
@@ -174,8 +264,8 @@ def corrupt_image(
     img = _ensure_rgb(img)
     if mode == "mixed":
         chosen = rng.choices(
-            ["blur", "banner", "occlusion", "missing"],
-            weights=[0.30, 0.30, 0.25, 0.15],
+            ["blur", "banner", "occlusion", "crop", "missing"],
+            weights=[0.24, 0.26, 0.18, 0.20, 0.12],
             k=1,
         )[0]
     else:
@@ -187,6 +277,8 @@ def corrupt_image(
         return add_promo_banner(img, rng, severity=severity), "banner"
     if chosen == "occlusion":
         return add_random_occlusion(img, rng, severity=severity), "occlusion"
+    if chosen == "crop":
+        return add_realistic_crop_and_jitter(img, rng, severity=severity), "crop"
     if chosen == "missing":
         return make_missing_image(img.size), "missing"
     return img, "clean"
@@ -214,12 +306,12 @@ def corrupt_text(
     mode: str = "mixed",
     severity: float = 0.8,
 ) -> Tuple[str, str]:
-    """Corrupt an e-commerce product title simulating marketplace text noise."""
+    """Corrupt an e-commerce product title simulating realistic marketplace text noise & seller rewrites."""
     text = (text or "").strip()
     if mode == "mixed":
         chosen = rng.choices(
-            ["drop", "typo", "spam", "missing"],
-            weights=[0.30, 0.25, 0.30, 0.15],
+            ["drop", "typo", "spam", "truncate", "diacritic_drop", "reorder", "missing"],
+            weights=[0.18, 0.14, 0.22, 0.14, 0.12, 0.10, 0.10],
             k=1,
         )[0]
     else:
@@ -228,6 +320,73 @@ def corrupt_text(
     words = text.split()
     if chosen == "missing" or len(words) == 0:
         return "", "missing"
+
+    if chosen == "truncate":
+        # Realistic mobile card / marketplace UI truncation (prefix, suffix, or center slice)
+        keep_frac = max(0.28, min(0.78, 0.80 - 0.42 * severity))
+        keep_k = max(2, int(round(len(words) * keep_frac)))
+        if keep_k >= len(words):
+            keep_k = max(1, len(words) - 1)
+        style = rng.choice(["prefix", "suffix", "middle"])
+        if style == "prefix":
+            return " ".join(words[:keep_k]), "truncate"
+        if style == "suffix":
+            return " ".join(words[-keep_k:]), "truncate"
+        start = rng.randint(0, max(0, len(words) - keep_k))
+        return " ".join(words[start : start + keep_k]), "truncate"
+
+    if chosen == "diacritic_drop":
+        # Full or partial Vietnamese diacritic removal (extremely common on Shopee/Lazada listings)
+        if rng.random() < 0.65:
+            return strip_vn_diacritics(text), "diacritic_drop"
+        out_words = [strip_vn_diacritics(w) if rng.random() < 0.6 else w for w in words]
+        return " ".join(out_words), "diacritic_drop"
+
+    if chosen == "reorder":
+        # Chunk-level reordering simulating different sellers placing brand/spec/type in different orders
+        if len(words) <= 3:
+            shuffled = list(words)
+            rng.shuffle(shuffled)
+            return " ".join(shuffled), "reorder"
+        chunk_size = max(2, len(words) // 3)
+        chunks = [words[i : i + chunk_size] for i in range(0, len(words), chunk_size)]
+        orig = [list(c) for c in chunks]
+        for _ in range(4):
+            rng.shuffle(chunks)
+            if chunks != orig:
+                break
+        if chunks == orig:
+            chunks = list(reversed(chunks))
+        return " ".join(w for c in chunks for w in c), "reorder"
+
+    if chosen == "seller_rewrite":
+        # Realistic cross-seller paraphrase: synonym substitution + chunk reorder + optional diacritic/promo shift
+        s_low = text
+        for src_p, dst_p in VN_SYNONYM_SWAPS:
+            if re.search(re.escape(src_p), s_low, flags=re.IGNORECASE):
+                if rng.random() < 0.7:
+                    s_low = re.sub(re.escape(src_p), dst_p, s_low, flags=re.IGNORECASE)
+            elif re.search(rf"\b{re.escape(dst_p)}\b", s_low, flags=re.IGNORECASE):
+                if rng.random() < 0.7:
+                    s_low = re.sub(rf"\b{re.escape(dst_p)}\b", src_p, s_low, flags=re.IGNORECASE)
+        rw_words = s_low.split()
+        # Drop up to 20% non-numeric filler words while keeping alphanumeric model/spec tokens
+        kept = [
+            w for w in rw_words
+            if any(ch.isdigit() for ch in w) or rng.random() > 0.18 * severity
+        ]
+        if len(kept) < 2:
+            kept = rw_words
+        if len(kept) >= 4 and rng.random() < 0.65:
+            split_at = rng.randint(1, len(kept) - 2)
+            kept = kept[split_at:] + kept[:split_at]
+        out_s = " ".join(kept)
+        if rng.random() < 0.35:
+            out_s = strip_vn_diacritics(out_s)
+        if rng.random() < 0.45:
+            tag = rng.choice(VN_SPAM_KEYWORDS)
+            out_s = f"[{tag.upper()}] {out_s}" if rng.random() < 0.5 else f"{out_s} - {tag}"
+        return out_s.strip(), "seller_rewrite"
 
     if chosen == "drop":
         keep_prob = max(0.15, 0.65 - 0.45 * severity)
@@ -380,3 +539,32 @@ def inject_label_noise(
 
     noisy[flip_mask] = 1.0 - noisy[flip_mask]
     return noisy, flip_mask
+
+
+# ---------------------------------------------------------------------------
+# Domain-Adaptive Quality Cue Scaler (Prevents English-to-VN Covariate Shift)
+# ---------------------------------------------------------------------------
+def fit_domain_cue_scalers(
+    q_img_arr: np.ndarray,
+    q_txt_arr: np.ndarray,
+    eps: float = 1e-4,
+) -> Dict[str, np.ndarray]:
+    """Fit mean/std scalers directly on target-domain quality cues (safe against zero-variance dims)."""
+    q_i = np.asarray(q_img_arr, dtype=np.float32)
+    q_t = np.asarray(q_txt_arr, dtype=np.float32)
+    img_mean = q_i.mean(axis=0).astype(np.float32)
+    img_scale = np.maximum(q_i.std(axis=0), eps).astype(np.float32)
+    txt_mean = q_t.mean(axis=0).astype(np.float32)
+    txt_scale = np.maximum(q_t.std(axis=0), eps).astype(np.float32)
+    return {
+        "img_mean": img_mean,
+        "img_scale": img_scale,
+        "txt_mean": txt_mean,
+        "txt_scale": txt_scale,
+    }
+
+
+def apply_domain_cue_scaler(q: np.ndarray, mean: np.ndarray, scale: np.ndarray, clip_val: float = 6.0) -> np.ndarray:
+    """Standardize cues and clip extreme OOD z-scores so QCA-Gate stays numerically stable."""
+    z = (np.asarray(q, dtype=np.float32) - mean) / np.maximum(scale, 1e-4)
+    return np.clip(z, -clip_val, clip_val).astype(np.float32)

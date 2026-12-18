@@ -1,13 +1,11 @@
-"""Production-grade FastAPI Workbench Backend for NAM-PM (Shopee / Lazada Vietnam).
+"""Production FastAPI Workbench Backend for NAM-PM v2 (Noise-Adaptive + Cross-Encoder + OCR + Continual Learning).
 
-Provides:
-  1. Two-Stage 1-to-Many Real Catalog Search (Stage 1: CLIP 512D cosine retrieval ->
-     Stage 2: Batched NAM-PM QCA-Gate re-ranking) across 200 real Lazada VN 2024 items
-     + any live items captured via the Chrome/Edge Extension.
-  2. 1-vs-1 QCA-Gate Pairwise Diagnostic Lab (NAM-PM vs Naive Fusion + 12 quality cues).
-  3. Live Chrome/Edge Extension Bridge (/api/clips) to ingest real Shopee/Lazada tabs
-     directly without screenshotting or manual copy-paste.
-  4. Serves the unslopped Web UI from `web_ui/`.
+Integrates all 5 specialized upgrades:
+  - Part 1: Fixed realistic VN noise augmentations & domain-native quality cue scaling (`cue_scalers_vn.npz`)
+  - Part 2: Packaging OCR (`RapidOCR`) + Multilingual Cross-Encoder (`mmarco-mMiniLMv2-L12-H384-v1`)
+  - Part 3: Domain-Agnostic Structured SKU Attribute & Conflict Reasoner (v2)
+  - Part 4: Anti-Overfitting `NAMPMv2` (residual metric adapters + QCA-Gate + Temperature Scaling + Uncertainty/OOD)
+  - Part 5: Unlimited SQLite Live Data Lake + Active Learning Queue + Autonomous Teacher Harvesting + Continual Update
 """
 
 from __future__ import annotations
@@ -19,6 +17,7 @@ import random
 import time
 import urllib.request
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -52,16 +51,24 @@ from src.config import (
     EMBED_DIM,
     ROOT_DIR,
 )
+from src.continual_learning import (
+    LiveDataLake,
+    compute_ood_score,
+    pack_pair_feature_dict,
+)
+from src.cross_reranker import MultilingualCrossReranker, canonicalize_vn_title
 from src.feature_extractor import CLIPFeatureExtractor
-from src.models import NAMPM, NaiveMultimodalMatcher
+from src.models import NAMPM, NAMPMv2, NaiveMultimodalMatcher
 from src.noise_engine import (
     VN_SPAM_KEYWORDS,
+    apply_domain_cue_scaler,
     compute_image_quality_cues,
     compute_text_quality_cues,
     corrupt_image,
     corrupt_text,
     make_missing_image,
 )
+from src.packaging_ocr import PackagingOCR
 
 WEB_UI_DIR = ROOT_DIR / "web_ui"
 VN_DIR = DATA_DIR / "vn_lazada"
@@ -69,9 +76,13 @@ VN_IMG_DIR = VN_DIR / "images"
 CLIPPED_DIR = DATA_DIR / "clipped_items"
 CLIPPED_DIR.mkdir(parents=True, exist_ok=True)
 CLIPS_JSON = CLIPPED_DIR / "clips.json"
-CATALOG_CACHE = VN_DIR / "workbench_catalog_large_index.npz"
+CATALOG_CACHE_V2 = VN_DIR / "workbench_catalog_v2_index.npz"
+CATALOG_CACHE_V1 = VN_DIR / "workbench_catalog_large_index.npz"
 LARGE_PARQUET = VN_DIR / "vn_lazada_large.parquet"
 MULTILINGUAL_TEXT_MODEL = "sentence-transformers/clip-ViT-B-32-multilingual-v1"
+V2_BASE_CKPT = CHECKPOINT_DIR / "M8_NAM_PM_v2.pt"
+V2_LIVE_CKPT = CHECKPOINT_DIR / "M8_NAM_PM_v2_live.pt"
+REPLAY_BUFFER_PATH = CHECKPOINT_DIR / "t0_replay_buffer.npz"
 
 CATEGORY_LABELS = {
     "home_lifestyle": "Nhà cửa & Đời sống",
@@ -80,6 +91,7 @@ CATEGORY_LABELS = {
     "fashion": "Thời trang",
     "babies_toys": "Mẹ & Bé",
     "extension_clip": "Lưu từ trình duyệt",
+    "live_ingested": "Dữ liệu thu thập mới",
 }
 
 
@@ -151,16 +163,28 @@ def _format_cues(qi: np.ndarray, qt: np.ndarray) -> Dict[str, Any]:
     }
 
 
+def _pack_cf(ce: Dict[str, float]) -> np.ndarray:
+    return np.array(
+        [
+            ce["ce_prob"],
+            ce["tok_jaccard"],
+            ce["tok_containment"],
+            ce["char_ngram_dice"],
+            ce["alnum_overlap"],
+            ce["alnum_conflict_ratio"],
+        ],
+        dtype=np.float32,
+    )
+
+
 class WorkbenchEngine:
-    """Holds live CLIP/Multilingual encoders, NAM-PM + Naive models, and the 200-item VN catalog."""
+    """Assembled NAM-PM v2 Engine: CLIP + mCLIP + Multilingual Cross-Encoder + RapidOCR + Live Data Lake."""
 
     def __init__(self) -> None:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.extractor = CLIPFeatureExtractor(CLIP_MODEL_NAME, device=self.device)
         try:
-            self.multi_txt = SentenceTransformer(
-                MULTILINGUAL_TEXT_MODEL, device=self.device, local_files_only=True
-            )
+            self.multi_txt = SentenceTransformer(MULTILINGUAL_TEXT_MODEL, device=self.device, local_files_only=True)
             self.multilingual_active = True
         except Exception:
             try:
@@ -170,40 +194,92 @@ class WorkbenchEngine:
                 self.multi_txt = None
                 self.multilingual_active = False
 
-        scalers = np.load(CHECKPOINT_DIR / "cue_scalers.npz")
-        self.img_mean = scalers["img_mean"].astype(np.float32)
-        self.img_scale = scalers["img_scale"].astype(np.float32)
-        self.txt_mean = scalers["txt_mean"].astype(np.float32)
-        self.txt_scale = scalers["txt_scale"].astype(np.float32)
+        # Part 2: Multilingual Cross-Encoder + Packaging OCR
+        self.reranker = MultilingualCrossReranker(device=self.device)
+        self.ocr = PackagingOCR()
 
+        # Part 5: Unlimited SQLite Live Data Lake & Continual Learning Manager
+        self.lake = LiveDataLake()
+
+        # Load Naive Baseline (v1) for side-by-side comparison
         naive_vn = CHECKPOINT_DIR / "M4_Naive_VN.pt"
-        nampm_vn = CHECKPOINT_DIR / "M7_NAM_PM_VN.pt"
-        self.mu_txt: Optional[np.ndarray] = None
-        self.vn_adapted = False
-
-        if self.multilingual_active and nampm_vn.exists() and naive_vn.exists():
+        self.naive_mu_txt: Optional[np.ndarray] = None
+        if self.multilingual_active and naive_vn.exists():
             naive_ckpt = torch.load(naive_vn, map_location=self.device, weights_only=False)
-            nampm_ckpt = torch.load(nampm_vn, map_location=self.device, weights_only=False)
-            self.mu_txt = np.asarray(nampm_ckpt["mu_txt"], dtype=np.float32)
-            self.vn_adapted = True
+            self.naive_mu_txt = np.asarray(naive_ckpt["mu_txt"], dtype=np.float32)
             self.naive_th = max(0.50, float(naive_ckpt["threshold"]))
-            self.nampm_th = max(0.50, float(nampm_ckpt["threshold"]))
-            print(f"[Workbench] Loaded VN Domain-Adapted NAM-PM (AUC={nampm_ckpt.get('val_auc', 0):.4f}, th={self.nampm_th:.2f})")
         else:
             naive_ckpt = torch.load(CHECKPOINT_DIR / "M4_Naive_Fusion.pt", map_location=self.device, weights_only=False)
-            nampm_ckpt = torch.load(CHECKPOINT_DIR / "M7_NAM_PM_Full.pt", map_location=self.device, weights_only=False)
             self.naive_th = float(naive_ckpt["threshold"])
-            self.nampm_th = float(nampm_ckpt["threshold"])
-
         self.naive_model = NaiveMultimodalMatcher(EMBED_DIM, 384).to(self.device)
         self.naive_model.load_state_dict(naive_ckpt["state_dict"])
         self.naive_model.eval()
 
-        self.nampm_model = NAMPM(EMBED_DIM, 6, 256, use_quality_cues=True, use_cross_bridge=True).to(self.device)
-        self.nampm_model.load_state_dict(nampm_ckpt["state_dict"])
-        self.nampm_model.eval()
+        # Part 4: Load NAM-PM v2 (preferring live continual version if promoted, else base M8_NAM_PM_v2.pt)
+        self.use_v2 = False
+        self.mu_txt: Optional[np.ndarray] = None
+        self.proto_img: Optional[np.ndarray] = None
+        self.proto_txt: Optional[np.ndarray] = None
+        self.model_version = "v2_base"
+        self.temperature = 1.0
 
-        # Catalog storage
+        v2_path = V2_LIVE_CKPT if V2_LIVE_CKPT.exists() else V2_BASE_CKPT
+        if v2_path.exists():
+            ck = torch.load(v2_path, map_location=self.device, weights_only=False)
+            sc = ck.get("scalers")
+            if sc is None:
+                sc_npz = np.load(CHECKPOINT_DIR / "cue_scalers_vn.npz")
+                sc = {k: sc_npz[k].astype(np.float32) for k in sc_npz.files}
+            self.scalers = {k: np.asarray(v, dtype=np.float32) for k, v in sc.items()}
+            self.img_mean = self.scalers["img_mean"]
+            self.img_scale = self.scalers["img_scale"]
+            self.txt_mean = self.scalers["txt_mean"]
+            self.txt_scale = self.scalers["txt_scale"]
+
+            self.nampm_model = NAMPMv2(EMBED_DIM, quality_dim=6, bottleneck=64, hidden_dim=64).to(self.device)
+            self.nampm_model.load_state_dict(ck["state_dict"])
+            self.nampm_model.eval()
+            self.use_v2 = True
+            self.vn_adapted = True
+            self.nampm_th = max(0.45, float(ck.get("threshold", 0.45)))
+            self.temperature = float(self.nampm_model.temperature.item())
+            self.model_version = str(ck.get("version_id", "M8_NAM_PM_v2"))
+
+            # Load OOD prototypes from base v2 checkpoint if live checkpoint omitted them
+            if ck.get("proto_img") is not None:
+                self.proto_img = np.asarray(ck["proto_img"], dtype=np.float32)
+                self.proto_txt = np.asarray(ck["proto_txt"], dtype=np.float32)
+            elif V2_BASE_CKPT.exists():
+                bck = torch.load(V2_BASE_CKPT, map_location="cpu", weights_only=False)
+                if bck.get("proto_img") is not None:
+                    self.proto_img = np.asarray(bck["proto_img"], dtype=np.float32)
+                    self.proto_txt = np.asarray(bck["proto_txt"], dtype=np.float32)
+            print(
+                f"[Workbench] Loaded NAM-PM v2 ({self.model_version}, temp={self.temperature:.3f}, "
+                f"th={self.nampm_th:.2f}, CrossEncoder={self.reranker.available}, OCR={self.ocr.available})"
+            )
+        else:
+            # Graceful fallback to v1 checkpoint if v2 hasn't been trained yet
+            scalers = np.load(CHECKPOINT_DIR / "cue_scalers.npz")
+            self.img_mean = scalers["img_mean"].astype(np.float32)
+            self.img_scale = scalers["img_scale"].astype(np.float32)
+            self.txt_mean = scalers["txt_mean"].astype(np.float32)
+            self.txt_scale = scalers["txt_scale"].astype(np.float32)
+            self.scalers = {
+                "img_mean": self.img_mean, "img_scale": self.img_scale,
+                "txt_mean": self.txt_mean, "txt_scale": self.txt_scale,
+            }
+            nampm_vn = CHECKPOINT_DIR / "M7_NAM_PM_VN.pt"
+            nampm_ckpt = torch.load(nampm_vn if nampm_vn.exists() else (CHECKPOINT_DIR / "M7_NAM_PM_Full.pt"), map_location=self.device, weights_only=False)
+            self.mu_txt = np.asarray(nampm_ckpt["mu_txt"], dtype=np.float32) if "mu_txt" in nampm_ckpt else None
+            self.vn_adapted = nampm_vn.exists()
+            self.nampm_th = max(0.50, float(nampm_ckpt["threshold"]))
+            self.nampm_model = NAMPM(EMBED_DIM, 6, 256, use_quality_cues=True, use_cross_bridge=True).to(self.device)
+            self.nampm_model.load_state_dict(nampm_ckpt["state_dict"])
+            self.nampm_model.eval()
+            self.model_version = "M7_NAM_PM_VN_v1"
+
+        # Catalog storage (Lazada VN + Unlimited Live Data Lake items!)
         self.catalog_items: List[Dict[str, Any]] = []
         self.cat_e_img: np.ndarray = np.zeros((0, EMBED_DIM), dtype=np.float32)
         self.cat_e_txt: np.ndarray = np.zeros((0, EMBED_DIM), dtype=np.float32)
@@ -211,43 +287,91 @@ class WorkbenchEngine:
         self.cat_q_txt: np.ndarray = np.zeros((0, 6), dtype=np.float32)
         self._load_or_build_catalog()
 
-        # Live clips from Chrome/Edge Extension (also indexed into catalog on restart)
+        # Live clips / Data Lake synchronization (unlimited storage, migrates legacy clips.json)
         self.clips: List[Dict[str, Any]] = self._load_clips()
         self._index_existing_clips()
+        self._index_lake_only_items()
+
         self.active_pair: Dict[str, Optional[str]] = {"A": None, "B": None}
         self.active_target: Optional[Dict[str, Any]] = self.clips[0] if self.clips else None
         self.last_scan: Optional[Dict[str, Any]] = None
         self.last_cluster_export: List[Dict[str, Any]] = []
+        self.pair_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
 
     def _center_txt(self, vecs: np.ndarray) -> np.ndarray:
-        if self.mu_txt is None:
+        if self.use_v2 or self.mu_txt is None:
             return vecs.astype(np.float32)
         c = vecs - self.mu_txt
         norms = np.linalg.norm(c, axis=-1, keepdims=True)
         return np.where(norms > 1e-8, c / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
 
+    def _center_txt_naive(self, vecs: np.ndarray) -> np.ndarray:
+        if self.naive_mu_txt is None:
+            return vecs.astype(np.float32)
+        c = vecs - self.naive_mu_txt
+        norms = np.linalg.norm(c, axis=-1, keepdims=True)
+        return np.where(norms > 1e-8, c / np.maximum(norms, 1e-8), 0.0).astype(np.float32)
+
+    def _cache_pair_for_feedback(
+        self,
+        title_a: str,
+        title_b: str,
+        ocr_a: str,
+        ocr_b: str,
+        feat_blob: bytes,
+        domain: str = "live",
+    ) -> str:
+        tok = f"pt_{uuid.uuid4().hex[:10]}"
+        self.pair_cache[tok] = {
+            "title_a": title_a,
+            "title_b": title_b,
+            "ocr_a": ocr_a,
+            "ocr_b": ocr_b,
+            "feat_blob": feat_blob,
+            "domain": domain,
+        }
+        if len(self.pair_cache) > 96:
+            self.pair_cache.popitem(last=False)
+        return tok
+
     @torch.inference_mode()
-    def encode_single(self, img: Image.Image, text: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        e_i = self.extractor.encode_images([img])[0].astype(np.float32)
+    def encode_single(
+        self,
+        img: Image.Image,
+        text: str,
+        run_ocr: bool = False,
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        q_i = compute_image_quality_cues(img).astype(np.float32)
+        if q_i[0] > 0.5 and self.use_v2:
+            e_i = np.zeros((EMBED_DIM,), dtype=np.float32)
+        else:
+            e_i = self.extractor.encode_images([img])[0].astype(np.float32)
+
         clean_t = (text or "").strip()
+        if run_ocr and q_i[0] < 0.5 and self.ocr.available:
+            enriched_t, _ = self.ocr.augment_title(clean_t, img)
+            if not clean_t and enriched_t:
+                clean_t = enriched_t
+
         if self.multi_txt is not None:
             if not clean_t:
                 e_t = np.zeros((EMBED_DIM,), dtype=np.float32)
             else:
-                raw_t = self.multi_txt.encode(
-                    [clean_t], normalize_embeddings=True, convert_to_numpy=True
-                )[0].astype(np.float32)
+                raw_t = self.multi_txt.encode([clean_t], normalize_embeddings=True, convert_to_numpy=True)[0].astype(np.float32)
                 e_t = self._center_txt(raw_t)
         else:
             e_t = self.extractor.encode_texts([clean_t])[0].astype(np.float32)
-        q_i = compute_image_quality_cues(img).astype(np.float32)
         q_t = compute_text_quality_cues(clean_t).astype(np.float32)
         return e_i, e_t, q_i, q_t
 
     def _scale_q_img(self, q: np.ndarray) -> np.ndarray:
+        if self.use_v2:
+            return apply_domain_cue_scaler(q, self.img_mean, self.img_scale)
         return (q - self.img_mean) / self.img_scale
 
     def _scale_q_txt(self, q: np.ndarray) -> np.ndarray:
+        if self.use_v2:
+            return apply_domain_cue_scaler(q, self.txt_mean, self.txt_scale)
         return (q - self.txt_mean) / self.txt_scale
 
     def _load_or_build_catalog(self) -> None:
@@ -268,10 +392,9 @@ class WorkbenchEngine:
                 if not l_path.exists():
                     continue
                 cat = str(r["category"])
-                item_id = f"vn_{r['product_id']}"
                 items.append(
                     {
-                        "id": item_id,
+                        "id": f"vn_{r['product_id']}",
                         "raw_id": str(r["product_id"]),
                         "title": str(r["title"]),
                         "alt_title": str(r["alt_title"]),
@@ -285,46 +408,17 @@ class WorkbenchEngine:
                     }
                 )
                 valid_rows.append((l_path, str(r["title"])))
-        else:
-            parquet = VN_DIR / "vn_lazada_pairs.parquet"
-            if not parquet.exists():
-                return
-            df = pd.read_parquet(parquet)
-            pos = df[df["label"] == 1].drop_duplicates(subset=["left_id"]).reset_index(drop=True)
-            for _, r in pos.iterrows():
-                l_path = _resolve_vn_img(r["left_img"])
-                r_path = _resolve_vn_img(r["right_img"])
-                if not l_path.exists():
-                    continue
-                cat = str(r["category"])
-                item_id = f"vn_{r['left_id']}"
-                items.append(
-                    {
-                        "id": item_id,
-                        "raw_id": str(r["left_id"]),
-                        "title": str(r["left_text"]),
-                        "alt_title": str(r["right_text"]),
-                        "category": cat,
-                        "category_label": CATEGORY_LABELS.get(cat, cat),
-                        "image_url": f"/catalog-img/{l_path.name}",
-                        "alt_image_url": f"/catalog-img/{r_path.name}" if r_path.exists() else f"/catalog-img/{l_path.name}",
-                        "image_path": str(l_path),
-                        "alt_image_path": str(r_path) if r_path.exists() else str(l_path),
-                        "source": "Lazada VN",
-                    }
-                )
-                valid_rows.append((l_path, str(r["left_text"])))
 
         self.catalog_items = items
+        cache_path = CATALOG_CACHE_V2 if self.use_v2 else CATALOG_CACHE_V1
         cache_ok = False
-        if CATALOG_CACHE.exists():
+        if cache_path.exists():
             try:
-                z = np.load(CATALOG_CACHE, allow_pickle=False)
+                z = np.load(cache_path, allow_pickle=False)
                 if (
                     z["e_img"].shape[0] == len(items)
                     and int(z["multilingual"][0]) == (1 if self.multilingual_active else 0)
-                    and "vn_adapted" in z.files
-                    and int(z["vn_adapted"][0]) == (1 if self.vn_adapted else 0)
+                    and int(z.get("v2_uncentered", np.array([0]))[0]) == (1 if self.use_v2 else 0)
                 ):
                     self.cat_e_img = z["e_img"].astype(np.float32)
                     self.cat_e_txt = z["e_txt"].astype(np.float32)
@@ -335,37 +429,47 @@ class WorkbenchEngine:
                 cache_ok = False
 
         if not cache_ok and items:
-            print(f"[Workbench] Indexing {len(items)} real Lazada VN products on {self.device}...")
+            print(f"[Workbench] Indexing {len(items)} Lazada VN products ({'v2 uncentered' if self.use_v2 else 'v1'}) on {self.device}...")
             imgs = [Image.open(p).convert("RGB") for p, _ in valid_rows]
             txts = [t for _, t in valid_rows]
             e_img = self.extractor.encode_images(imgs, batch_size=32).astype(np.float32)
             if self.multi_txt is not None:
-                raw_t = self.multi_txt.encode(
-                    txts, batch_size=64, normalize_embeddings=True, convert_to_numpy=True
-                ).astype(np.float32)
-                e_txt = self._center_txt(raw_t)
+                raw_t = self.multi_txt.encode(txts, batch_size=64, normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
+                e_txt = raw_t if self.use_v2 else self._center_txt(raw_t)
             else:
                 e_txt = self.extractor.encode_texts(txts, batch_size=64).astype(np.float32)
             q_img = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
             q_txt = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
             self.cat_e_img, self.cat_e_txt, self.cat_q_img, self.cat_q_txt = e_img, e_txt, q_img, q_txt
             np.savez_compressed(
-                CATALOG_CACHE,
+                cache_path,
                 e_img=e_img,
                 e_txt=e_txt,
                 q_img=q_img,
                 q_txt=q_txt,
                 multilingual=np.array([1 if self.multilingual_active else 0], dtype=np.int32),
                 vn_adapted=np.array([1 if self.vn_adapted else 0], dtype=np.int32),
+                v2_uncentered=np.array([1 if self.use_v2 else 0], dtype=np.int32),
             )
-            print("[Workbench] Saved Lazada VN catalog index cache.")
+            print(f"[Workbench] Saved catalog index cache to {cache_path.name}.")
+
+    def _append_catalog_vector(self, meta: Dict[str, Any], e_i: np.ndarray, e_t: np.ndarray, q_i: np.ndarray, q_t: np.ndarray) -> None:
+        self.catalog_items.append(meta)
+        self.cat_e_img = np.vstack([self.cat_e_img, e_i[None, :]]) if len(self.cat_e_img) else e_i[None, :]
+        self.cat_e_txt = np.vstack([self.cat_e_txt, e_t[None, :]]) if len(self.cat_e_txt) else e_t[None, :]
+        self.cat_q_img = np.vstack([self.cat_q_img, q_i[None, :]]) if len(self.cat_q_img) else q_i[None, :]
+        self.cat_q_txt = np.vstack([self.cat_q_txt, q_t[None, :]]) if len(self.cat_q_txt) else q_t[None, :]
 
     def _index_existing_clips(self) -> None:
+        existing_ids = {it["id"] for it in self.catalog_items}
         for item in self.clips:
+            if item["id"] in existing_ids:
+                continue
             try:
                 im = Image.open(item["image_path"]).convert("RGB")
                 e_i, e_t, q_i, q_t = self.encode_single(im, item["title"])
-                self.catalog_items.append(
+                ood = compute_ood_score(e_i, e_t, self.proto_img, self.proto_txt)
+                self._append_catalog_vector(
                     {
                         "id": item["id"],
                         "raw_id": item["id"],
@@ -381,14 +485,56 @@ class WorkbenchEngine:
                         "price": item.get("price", ""),
                         "page_url": item.get("page_url", ""),
                         "variants": item.get("variants") or [],
-                    }
+                    },
+                    e_i, e_t, q_i, q_t,
                 )
-                self.cat_e_img = np.vstack([self.cat_e_img, e_i[None, :]]) if len(self.cat_e_img) else e_i[None, :]
-                self.cat_e_txt = np.vstack([self.cat_e_txt, e_t[None, :]]) if len(self.cat_e_txt) else e_t[None, :]
-                self.cat_q_img = np.vstack([self.cat_q_img, q_i[None, :]]) if len(self.cat_q_img) else q_i[None, :]
-                self.cat_q_txt = np.vstack([self.cat_q_txt, q_t[None, :]]) if len(self.cat_q_txt) else q_t[None, :]
+                # Sync legacy clips into unlimited Live Data Lake
+                self.lake.ingest_item(
+                    item_id=item["id"],
+                    title=item["title"],
+                    e_img=e_i, e_txt=e_t, q_img=q_i, q_txt=q_t,
+                    price=item.get("price", ""),
+                    source=item.get("source", "Trình duyệt"),
+                    page_url=item.get("page_url", ""),
+                    category="extension_clip",
+                    variants=item.get("variants") or [],
+                    image_path=item["image_path"],
+                    image_url=item["image_url"],
+                    ood_score=ood,
+                )
             except Exception:
                 continue
+
+    def _index_lake_only_items(self) -> None:
+        """Index any persisted items from the unlimited SQLite Live Data Lake not already in memory."""
+        existing_ids = {it["id"] for it in self.catalog_items}
+        for row in self.lake.list_items(limit=2000):
+            if row["item_id"] in existing_ids:
+                continue
+            if row["e_img"] is None or row["e_txt"] is None:
+                continue
+            self._append_catalog_vector(
+                {
+                    "id": row["item_id"],
+                    "raw_id": row["item_id"],
+                    "title": row["title"],
+                    "alt_title": row["title"],
+                    "category": row["category"] or "live_ingested",
+                    "category_label": row["source"] or CATEGORY_LABELS.get(row["category"], "Dữ liệu mới"),
+                    "image_url": row["image_url"] or "",
+                    "alt_image_url": row["image_url"] or "",
+                    "image_path": row["image_path"] or "",
+                    "alt_image_path": row["image_path"] or "",
+                    "source": row["source"] or "Live Lake",
+                    "price": row["price"] or "",
+                    "page_url": row["page_url"] or "",
+                    "variants": row["variants"] or [],
+                    "ocr_text": row["ocr_text"] or "",
+                },
+                row["e_img"], row["e_txt"],
+                row["q_img"] if row["q_img"] is not None else np.zeros(6, dtype=np.float32),
+                row["q_txt"] if row["q_txt"] is not None else np.zeros(6, dtype=np.float32),
+            )
 
     def _load_clips(self) -> List[Dict[str, Any]]:
         if not CLIPS_JSON.exists():
@@ -418,7 +564,6 @@ class WorkbenchEngine:
         clean_source = (source or "Trình duyệt").strip()
         clean_variants = [str(v).strip() for v in (variants or []) if str(v).strip()][:20]
 
-        # Deduplicate exact same (title, page_url) clip so repeated clicks don't self-match!
         existing = next(
             (
                 c for c in self.clips
@@ -449,9 +594,14 @@ class WorkbenchEngine:
         im_save.thumbnail((640, 640), Image.Resampling.LANCZOS)
         im_save.save(fpath, format="JPEG", quality=90)
 
+        ocr_txt = ""
+        if self.ocr.available and compute_image_quality_cues(im_save)[0] < 0.5:
+            ocr_txt = self.ocr.extract_text(im_save, filter_promo=True)["clean_text"]
+
         item = {
             "id": cid,
             "title": clean_title,
+            "ocr_text": ocr_txt,
             "price": clean_price,
             "source": clean_source,
             "page_url": clean_url,
@@ -462,18 +612,37 @@ class WorkbenchEngine:
             "category_label": CATEGORY_LABELS["extension_clip"],
             "timestamp": datetime.now().strftime("%H:%M:%S · %d/%m"),
         }
+        # Unlimited persistence in Live Data Lake (removed old 150-item cap!)
         self.clips.insert(0, item)
-        self.clips = self.clips[:150]
         self._save_clips()
 
+        e_i, e_t, q_i, q_t = self.encode_single(im_save, item["title"])
+        ood = compute_ood_score(e_i, e_t, self.proto_img, self.proto_txt)
+        item["ood_score"] = ood
+
+        self.lake.ingest_item(
+            item_id=cid,
+            title=item["title"],
+            e_img=e_i, e_txt=e_t, q_img=q_i, q_txt=q_t,
+            ocr_text=ocr_txt,
+            price=clean_price,
+            source=clean_source,
+            page_url=clean_url,
+            category="extension_clip",
+            variants=clean_variants,
+            image_path=str(fpath),
+            image_url=item["image_url"],
+            ood_score=ood,
+        )
+
         if add_to_catalog:
-            e_i, e_t, q_i, q_t = self.encode_single(im_save, item["title"])
-            self.catalog_items.append(
+            self._append_catalog_vector(
                 {
                     "id": cid,
                     "raw_id": cid,
                     "title": item["title"],
                     "alt_title": item["title"],
+                    "ocr_text": ocr_txt,
                     "category": "extension_clip",
                     "category_label": item["source"],
                     "image_url": item["image_url"],
@@ -484,21 +653,16 @@ class WorkbenchEngine:
                     "price": item["price"],
                     "page_url": item["page_url"],
                     "variants": clean_variants,
-                }
+                },
+                e_i, e_t, q_i, q_t,
             )
-            self.cat_e_img = np.vstack([self.cat_e_img, e_i[None, :]]) if len(self.cat_e_img) else e_i[None, :]
-            self.cat_e_txt = np.vstack([self.cat_e_txt, e_t[None, :]]) if len(self.cat_e_txt) else e_t[None, :]
-            self.cat_q_img = np.vstack([self.cat_q_img, q_i[None, :]]) if len(self.cat_q_img) else q_i[None, :]
-            self.cat_q_txt = np.vstack([self.cat_q_txt, q_t[None, :]]) if len(self.cat_q_txt) else q_t[None, :]
         return item
 
-    def add_clips_batch(self, raw_items: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Parallel-fetch images and batch-encode search-result cards from Shopee/Lazada/Tiki."""
-        existing_keys = {
-            (c["title"].strip().lower(), c.get("page_url", "").strip()) for c in self.clips
-        }
+    def add_clips_batch(self, raw_items: List[Dict[str, Any]], auto_harvest: bool = True) -> Dict[str, Any]:
+        """Parallel-fetch images, persist unlimited batch into Live Data Lake, and auto-harvest training pairs."""
+        existing_keys = {(c["title"].strip().lower(), c.get("page_url", "").strip()) for c in self.clips}
         to_fetch = []
-        for it in raw_items[:35]:
+        for it in raw_items[:45]:
             t = (it.get("title") or "").strip()
             u = (it.get("page_url") or "").strip()
             if not t or (t.lower(), u) in existing_keys:
@@ -507,12 +671,12 @@ class WorkbenchEngine:
             to_fetch.append(it)
 
         if not to_fetch:
-            return {"added": 0, "catalog_size": len(self.catalog_items), "clips_count": len(self.clips)}
+            return {"added": 0, "catalog_size": len(self.catalog_items), "clips_count": len(self.clips), "harvested": 0}
 
         def _fetch(it: Dict[str, Any]):
             im = _decode_data_url_or_fetch(it.get("image_data"), it.get("image_url"))
             if im is None:
-                return None
+                im = make_missing_image((224, 224))
             return it, im
 
         fetched = []
@@ -521,12 +685,7 @@ class WorkbenchEngine:
                 if res is not None:
                     fetched.append(res)
 
-        if not fetched:
-            return {"added": 0, "catalog_size": len(self.catalog_items), "clips_count": len(self.clips)}
-
-        imgs = []
-        txts = []
-        new_records = []
+        imgs, txts, new_records = [], [], []
         ts = datetime.now().strftime("%H:%M:%S · %d/%m")
         for it, im in fetched:
             cid = f"clip_{uuid.uuid4().hex[:8]}"
@@ -553,21 +712,45 @@ class WorkbenchEngine:
             new_records.append(rec)
 
         e_i = self.extractor.encode_images(imgs, batch_size=32).astype(np.float32)
+        q_i = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
+        if self.use_v2:
+            for k in range(len(imgs)):
+                if q_i[k, 0] > 0.5:
+                    e_i[k] = 0.0
         if self.multi_txt is not None:
             raw_t = self.multi_txt.encode(txts, batch_size=64, normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
             e_t = self._center_txt(raw_t)
         else:
             e_t = self.extractor.encode_texts(txts, batch_size=64).astype(np.float32)
-        q_i = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
         q_t = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
 
         for rec in reversed(new_records):
             self.clips.insert(0, rec)
-        self.clips = self.clips[:150]
         self._save_clips()
 
-        for rec in new_records:
-            self.catalog_items.append(
+        lake_batch_items = []
+        for idx, rec in enumerate(new_records):
+            ood = compute_ood_score(e_i[idx], e_t[idx], self.proto_img, self.proto_txt)
+            self.lake.ingest_item(
+                item_id=rec["id"],
+                title=rec["title"],
+                e_img=e_i[idx], e_txt=e_t[idx], q_img=q_i[idx], q_txt=q_t[idx],
+                price=rec["price"],
+                source=rec["source"],
+                page_url=rec["page_url"],
+                category="extension_clip",
+                image_path=rec["image_path"],
+                image_url=rec["image_url"],
+                ood_score=ood,
+            )
+            lake_batch_items.append(
+                {
+                    "title": rec["title"],
+                    "e_img": e_i[idx], "e_txt": e_t[idx],
+                    "q_img": q_i[idx], "q_txt": q_t[idx],
+                }
+            )
+            self._append_catalog_vector(
                 {
                     "id": rec["id"],
                     "raw_id": rec["id"],
@@ -582,14 +765,64 @@ class WorkbenchEngine:
                     "source": rec["source"],
                     "price": rec["price"],
                     "page_url": rec["page_url"],
-                }
+                },
+                e_i[idx], e_t[idx], q_i[idx], q_t[idx],
             )
-        self.cat_e_img = np.vstack([self.cat_e_img, e_i]) if len(self.cat_e_img) else e_i
-        self.cat_e_txt = np.vstack([self.cat_e_txt, e_t]) if len(self.cat_e_txt) else e_t
-        self.cat_q_img = np.vstack([self.cat_q_img, q_i]) if len(self.cat_q_img) else q_i
-        self.cat_q_txt = np.vstack([self.cat_q_txt, q_t]) if len(self.cat_q_txt) else q_t
 
-        return {"added": len(new_records), "catalog_size": len(self.catalog_items), "clips_count": len(self.clips)}
+        harvest_info = {"harvested_total": 0, "harvested_pos": 0, "harvested_neg": 0}
+        if auto_harvest and len(lake_batch_items) >= 2:
+            harvest_info = self.lake.harvest_weak_pairs(lake_batch_items, self.reranker, domain="live_batch_ingest", max_pairs=40)
+
+        return {
+            "added": len(new_records),
+            "catalog_size": len(self.catalog_items),
+            "clips_count": len(self.clips),
+            "lake_items": self.lake.get_stats()["lake_items"],
+            "harvested": harvest_info["harvested_total"],
+            "harvest_detail": harvest_info,
+        }
+
+    def _run_nampm_batch(
+        self,
+        e_i1: np.ndarray, e_i2: np.ndarray,
+        e_t1: np.ndarray, e_t2: np.ndarray,
+        q_i1: np.ndarray, q_i2: np.ndarray,
+        q_t1: np.ndarray, q_t2: np.ndarray,
+        cf: Optional[np.ndarray] = None,
+    ) -> Dict[str, np.ndarray]:
+        ti1 = torch.from_numpy(e_i1).to(self.device)
+        ti2 = torch.from_numpy(e_i2).to(self.device)
+        tt1 = torch.from_numpy(e_t1).to(self.device)
+        tt2 = torch.from_numpy(e_t2).to(self.device)
+        tqi1 = torch.from_numpy(self._scale_q_img(q_i1)).to(self.device)
+        tqi2 = torch.from_numpy(self._scale_q_img(q_i2)).to(self.device)
+        tqt1 = torch.from_numpy(self._scale_q_txt(q_t1)).to(self.device)
+        tqt2 = torch.from_numpy(self._scale_q_txt(q_t2)).to(self.device)
+
+        if self.use_v2:
+            tcf = torch.from_numpy(cf).to(self.device) if cf is not None else None
+            out = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2, tcf)
+            probs = out["prob"].cpu().numpy()
+            unc = out["uncertainty"].cpu().numpy()
+            dis = out["disagreement"].cpu().numpy()
+        else:
+            out = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2)
+            probs = torch.sigmoid(out["logit"]).cpu().numpy()
+            p_cl = np.clip(probs, 1e-6, 1.0 - 1e-6)
+            unc = -(p_cl * np.log(p_cl) + (1.0 - p_cl) * np.log(1.0 - p_cl)) / 0.69314718
+            dis = np.zeros_like(probs)
+
+        return {
+            "prob": probs,
+            "logit": out["logit"].cpu().numpy(),
+            "branch_img_prob": torch.sigmoid(out["logit_img"]).cpu().numpy(),
+            "branch_txt_prob": torch.sigmoid(out["logit_txt"]).cpu().numpy(),
+            "g_img": out["g_img"].cpu().numpy(),
+            "g_txt": out["g_txt"].cpu().numpy(),
+            "g_cross": out["g_cross"].cpu().numpy(),
+            "uncertainty": unc,
+            "disagreement": dis,
+        }
 
     @torch.inference_mode()
     def search_catalog(
@@ -609,59 +842,113 @@ class WorkbenchEngine:
             im_q, _ = corrupt_image(im_q, rng, mode=img_noise, severity=0.85)
         txt_q = _apply_noise_text((query_title or "").strip(), txt_noise, rng)
 
-        e_i, e_t, q_i, q_t = self.encode_single(im_q, txt_q)
+        # Packaging OCR rescue ONLY when title is missing or very short/vague (<24 chars)
+        # Never pollute a full product title with marketplace sale-banner OCR!
+        ocr_q = ""
+        eff_txt_q = txt_q
+        if self.ocr.available and compute_image_quality_cues(im_q)[0] < 0.5 and len(txt_q) < 24:
+            eff_txt_q, ocr_q = self.ocr.augment_title(txt_q, im_q)
+
+        e_i, e_t, q_i, q_t = self.encode_single(im_q, eff_txt_q)
+        query_ood = compute_ood_score(e_i, e_t, self.proto_img, self.proto_txt)
         t_enc = (time.perf_counter() - t0) * 1000.0
 
-        # Stage 1: Fast cosine retrieval across catalog (combine clean channels smartly)
+        # Stage 1: Hybrid 3-Channel Retrieval (Visual + Dynamically-Centered Text + Fast Canonical Lexical Recall)
+        # Subtracting live catalog mean ONLY in Stage 1 removes mCLIP anisotropy across all domains without distorting Stage 2!
         t1 = time.perf_counter()
         sim_i = self.cat_e_img @ e_i
         sim_t = self.cat_e_txt @ e_t
-        # Cross-modal rescue during Stage 1 retrieval when 1 channel is missing!
-        sim_cross = 0.5 * ((self.cat_e_txt @ e_i) + (self.cat_e_img @ e_t))
-        if q_i[0] > 0.5:
-            stage1_score = 0.80 * sim_t + 0.20 * sim_cross
-        elif q_t[0] > 0.5:
-            stage1_score = 0.75 * sim_i + 0.25 * sim_cross
+        if len(self.cat_e_txt) > 2 and float(np.linalg.norm(e_t)) > 1e-5:
+            mu_live = self.cat_e_txt.mean(axis=0)
+            cat_c = self.cat_e_txt - mu_live
+            cat_c = cat_c / np.maximum(np.linalg.norm(cat_c, axis=-1, keepdims=True), 1e-8)
+            q_c = e_t - mu_live
+            q_c = q_c / max(float(np.linalg.norm(q_c)), 1e-8)
+            sim_t_retr = cat_c @ q_c
         else:
-            stage1_score = 0.50 * sim_i + 0.40 * sim_t + 0.10 * sim_cross
+            sim_t_retr = sim_t
 
+        # Fast canonical lexical recall (<2ms across 1,500 items): rescues SKU codes buried inside spam + banner noise!
         n_cat = len(self.catalog_items)
+        sim_lex = np.zeros((n_cat,), dtype=np.float32)
+        q_canon = canonicalize_vn_title(eff_txt_q)
+        q_toks = {t for t in q_canon.split() if len(t) >= 2}
+        if q_toks:
+            for ci_idx, it in enumerate(self.catalog_items):
+                c_toks = it.get("_canon_toks")
+                if c_toks is None:
+                    c_toks = {t for t in canonicalize_vn_title(it["title"]).split() if len(t) >= 2}
+                    it["_canon_toks"] = c_toks
+                if c_toks:
+                    inter = q_toks & c_toks
+                    if inter:
+                        # Weight alphanumeric SKU tokens higher
+                        score_l = sum(2.5 if (any(ch.isdigit() for ch in w) and any(ch.isalpha() for ch in w)) else 1.0 for w in inter)
+                        sim_lex[ci_idx] = score_l / max(min(len(q_toks), len(c_toks)), 1)
+
+        if q_i[0] > 0.5:
+            stage1_score = 0.65 * sim_t_retr + 0.35 * sim_lex
+        elif q_t[0] > 0.5:
+            stage1_score = sim_i
+        else:
+            stage1_score = 0.40 * sim_i + 0.38 * sim_t_retr + 0.22 * sim_lex
+
         cand_k = min(36, n_cat)
-        order = np.argsort(-stage1_score)
-        cand_idx: List[int] = []
-        for idx in order:
-            if exclude_id and self.catalog_items[int(idx)]["id"] == exclude_id:
+        # Union of top combined, top visual, top centered-text, and top lexical candidates!
+        pool_idx: List[int] = []
+        seen_c: set = set()
+        for arr, lim in [(stage1_score, 18), (sim_i, 10), (sim_t_retr, 10), (sim_lex, 10)]:
+            if len(arr) == 0:
                 continue
-            cand_idx.append(int(idx))
-            if len(cand_idx) >= cand_k:
+            for idx in np.argsort(-arr)[: lim + 2]:
+                ii = int(idx)
+                if ii in seen_c:
+                    continue
+                if exclude_id and self.catalog_items[ii]["id"] == exclude_id:
+                    continue
+                seen_c.add(ii)
+                pool_idx.append(ii)
+                if len(pool_idx) >= cand_k:
+                    break
+            if len(pool_idx) >= cand_k:
                 break
+        cand_idx = pool_idx[:cand_k]
         t_stage1 = (time.perf_counter() - t1) * 1000.0
 
-        # Stage 2: Batched NAM-PM + Naive re-ranking
+        # Stage 2: Multilingual Cross-Encoder + Batched NAM-PM v2 + Naive Baseline
         t2 = time.perf_counter()
         B = len(cand_idx)
-        e_i1 = torch.from_numpy(np.repeat(e_i[None, :], B, axis=0)).to(self.device)
-        e_t1 = torch.from_numpy(np.repeat(e_t[None, :], B, axis=0)).to(self.device)
-        q_i1 = torch.from_numpy(np.repeat(self._scale_q_img(q_i)[None, :], B, axis=0)).to(self.device)
-        q_t1 = torch.from_numpy(np.repeat(self._scale_q_txt(q_t)[None, :], B, axis=0)).to(self.device)
+        cand_titles = [self.catalog_items[c]["title"] for c in cand_idx]
+        ce_list = self.reranker.score_pairs([(eff_txt_q, ct) for ct in cand_titles], batch_size=32, symmetric=True)
+        cf_np = np.stack([_pack_cf(c) for c in ce_list], axis=0) if B > 0 else np.zeros((0, 6), dtype=np.float32)
 
-        e_i2 = torch.from_numpy(self.cat_e_img[cand_idx]).to(self.device)
-        e_t2 = torch.from_numpy(self.cat_e_txt[cand_idx]).to(self.device)
-        q_i2 = torch.from_numpy(self._scale_q_img(self.cat_q_img[cand_idx])).to(self.device)
-        q_t2 = torch.from_numpy(self._scale_q_txt(self.cat_q_txt[cand_idx])).to(self.device)
+        e_i1_np = np.repeat(e_i[None, :], B, axis=0)
+        e_t1_np = np.repeat(e_t[None, :], B, axis=0)
+        q_i1_np = np.repeat(q_i[None, :], B, axis=0)
+        q_t1_np = np.repeat(q_t[None, :], B, axis=0)
+        e_i2_np = self.cat_e_img[cand_idx]
+        e_t2_np = self.cat_e_txt[cand_idx]
+        q_i2_np = self.cat_q_img[cand_idx]
+        q_t2_np = self.cat_q_txt[cand_idx]
 
-        out_nam = self.nampm_model(e_i1, e_i2, e_t1, e_t2, q_i1, q_i2, q_t1, q_t2)
-        logit_nam = out_nam["logit"].cpu().numpy()
-        p_nam = torch.sigmoid(out_nam["logit"]).cpu().numpy()
-        g_img = out_nam["g_img"].cpu().numpy()
-        g_txt = out_nam["g_txt"].cpu().numpy()
-        g_cross = out_nam["g_cross"].cpu().numpy()
+        nam_out = self._run_nampm_batch(e_i1_np, e_i2_np, e_t1_np, e_t2_np, q_i1_np, q_i2_np, q_t1_np, q_t2_np, cf_np)
+        p_nam = nam_out["prob"]
+        g_img = nam_out["g_img"]
+        g_txt = nam_out["g_txt"]
+        g_cross = nam_out["g_cross"]
+        unc_arr = nam_out["uncertainty"]
+        dis_arr = nam_out["disagreement"]
 
-        out_naive = self.naive_model(e_i1, e_i2, e_t1, e_t2)
+        out_naive = self.naive_model(
+            torch.from_numpy(e_i1_np).to(self.device),
+            torch.from_numpy(e_i2_np).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t1_np)).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t2_np)).to(self.device),
+        )
         p_naive = torch.sigmoid(out_naive["logit"]).cpu().numpy()
         t_stage2 = (time.perf_counter() - t2) * 1000.0
 
-        # Stage 2 + Stage 3: Combine NAM-PM probability with Fine-Grained SKU Attribute Verifier
+        # Stage 3: Domain-Agnostic SKU Attribute & Packaging Audit
         cand_cos_i = sim_i[cand_idx]
         cand_cos_t = sim_t[cand_idx]
         qca_sim = g_img * cand_cos_i + g_txt * cand_cos_t
@@ -671,56 +958,67 @@ class WorkbenchEngine:
         for k_i in range(B):
             c_idx = cand_idx[k_i]
             meta = self.catalog_items[c_idx]
-            # Open candidate image only for top-6 high-neural candidates to verify packaging color bands fast
             cand_im = None
-            if float(p_nam[k_i]) >= 0.35 and Path(meta["image_path"]).exists():
+            if float(p_nam[k_i]) >= 0.30 and meta.get("image_path") and Path(meta["image_path"]).exists():
                 try:
                     cand_im = Image.open(meta["image_path"]).convert("RGB")
                 except Exception:
                     cand_im = None
             aud = verify_sku_consistency(
-                txt_q,
+                eff_txt_q,
                 meta["title"],
                 img_a=im_q if q_i[0] < 0.5 else None,
                 img_b=cand_im,
                 cos_txt=float(cand_cos_t[k_i]),
                 variants_a=query_variants,
                 variants_b=meta.get("variants") or None,
+                ocr_a=ocr_q,
+                ocr_b=meta.get("ocr_text", ""),
             )
             audits.append(aud)
             p_eff = float(p_nam[k_i])
             if aud.get("matched_variant") and not aud["has_conflict"]:
-                # Re-score with the resolved sub-variant title so multi-option parent matches single SKU honestly!
-                et_a_v = self._center_txt(
-                    self.multi_txt.encode([aud["effective_title_a"]], normalize_embeddings=True, convert_to_numpy=True)[0].astype(np.float32)
-                ) if self.multi_txt is not None else self.extractor.encode_texts([aud["effective_title_a"]])[0].astype(np.float32)
-                et_b_v = self._center_txt(
-                    self.multi_txt.encode([aud["effective_title_b"]], normalize_embeddings=True, convert_to_numpy=True)[0].astype(np.float32)
-                ) if self.multi_txt is not None else self.extractor.encode_texts([aud["effective_title_b"]])[0].astype(np.float32)
-                cos_t_v = float(np.dot(et_a_v, et_b_v))
-                if cos_t_v >= 0.55 and float(cand_cos_i[k_i]) >= 0.52:
-                    o_v = self.nampm_model(
-                        e_i1[k_i:k_i+1], e_i2[k_i:k_i+1],
-                        torch.from_numpy(et_a_v[None, :]).to(self.device),
-                        torch.from_numpy(et_b_v[None, :]).to(self.device),
-                        q_i1[k_i:k_i+1], q_i2[k_i:k_i+1], q_t1[k_i:k_i+1], q_t2[k_i:k_i+1],
-                    )
-                    p_v = float(torch.sigmoid(o_v["logit"]).item())
-                    # Blend neural variant score with strong multimodal + exact sub-variant alignment
-                    p_eff = max(p_eff, p_v, min(0.92, 0.45 * float(cand_cos_i[k_i]) + 0.55 * cos_t_v + 0.12))
+                ce_v = self.reranker.score_one(aud["effective_title_a"], aud["effective_title_b"])
+                p_eff = max(p_eff, min(0.92, 0.40 * max(0.50, float(cand_cos_i[k_i])) + 0.60 * ce_v["combined_text_prob"] + 0.10))
             calibrated_p[k_i] = apply_sku_calibration(p_eff, aud)
 
         rank_score = calibrated_p + 0.12 * qca_sim
         rank_order = np.argsort(-rank_score)[:top_k]
         results = []
-        for r_i in rank_order:
+        for rank_pos, r_i in enumerate(rank_order):
             ri = int(r_i)
             c_idx = cand_idx[ri]
             meta = self.catalog_items[c_idx]
             prob_neural = float(p_nam[ri])
             prob_n = float(calibrated_p[ri])
             prob_v = float(p_naive[ri])
+            unc_v = float(unc_arr[ri])
+            dis_v = float(dis_arr[ri])
             aud = audits[ri]
+            blob = pack_pair_feature_dict(
+                e_i1_np[ri], e_i2_np[ri], e_t1_np[ri], e_t2_np[ri],
+                q_i1_np[ri], q_i2_np[ri], q_t1_np[ri], q_t2_np[ri],
+                cf_np[ri],
+            )
+            ptok = self._cache_pair_for_feedback(
+                eff_txt_q or "(Ảnh không tiêu đề)", meta["title"], ocr_q, meta.get("ocr_text", ""), blob, domain="search"
+            )
+            # Auto-enqueue top-1 candidate into Active Learning queue if uncertain or OOD!
+            if rank_pos == 0 and (unc_v >= 0.42 or query_ood >= 0.48 or dis_v >= 0.40):
+                self.lake.log_uncertain_pair(
+                    title_a=eff_txt_q or "(Ảnh không tiêu đề)",
+                    title_b=meta["title"],
+                    feat_blob=blob,
+                    pred_prob=prob_n,
+                    uncertainty=unc_v,
+                    ood_score=query_ood,
+                    disagreement=dis_v,
+                    ocr_a=ocr_q,
+                    ocr_b=meta.get("ocr_text", ""),
+                    img_b_url=meta["image_url"],
+                    domain=meta.get("category", "search"),
+                )
+
             results.append(
                 {
                     "id": meta["id"],
@@ -740,6 +1038,12 @@ class WorkbenchEngine:
                     "g_cross": round(float(g_cross[ri]), 4),
                     "cos_img": round(float(sim_i[c_idx]), 4),
                     "cos_txt": round(float(sim_t[c_idx]), 4),
+                    "ce_prob": round(float(ce_list[ri]["ce_prob"]), 4),
+                    "lexical_score": round(float(ce_list[ri]["lexical_score"]), 4),
+                    "uncertainty": round(unc_v, 4),
+                    "ood_score": round(query_ood, 4),
+                    "is_ood": bool(query_ood >= 0.48),
+                    "pair_token": ptok,
                     "sku_audit": {
                         "has_conflict": aud["has_conflict"],
                         "conflicts": aud["conflicts"],
@@ -752,9 +1056,12 @@ class WorkbenchEngine:
         return {
             "query": {
                 "processed_title": txt_q if txt_q else "(Tiêu đề trống)",
+                "ocr_text": ocr_q,
                 "processed_image": _img_to_data_url(im_q, max_side=360),
                 "img_noise": img_noise,
                 "txt_noise": txt_noise,
+                "ood_score": round(query_ood, 4),
+                "is_ood": bool(query_ood >= 0.48),
                 "cues": _format_cues(q_i, q_t),
             },
             "telemetry": {
@@ -767,6 +1074,9 @@ class WorkbenchEngine:
                 "naive_threshold": round(self.naive_th, 3),
                 "device": self.device,
                 "multilingual": self.multilingual_active,
+                "model_version": self.model_version,
+                "cross_encoder_active": self.reranker.available,
+                "ocr_active": self.ocr.available,
             },
             "results": results,
         }
@@ -792,66 +1102,95 @@ class WorkbenchEngine:
         t_a = (title_a or "").strip()
         t_b = _apply_noise_text((title_b or "").strip(), txt_b_noise, rng)
 
-        e_i1, e_t1, q_i1, q_t1 = self.encode_single(im_a, t_a)
-        e_i2, e_t2, q_i2, q_t2 = self.encode_single(im_b, t_b)
+        # Part 2A: Selective Packaging OCR (only augment title when title is missing or short/vague <24 chars;
+        # prevents promo banners on full-title thumbnails from polluting clean Vietnamese text!)
+        ocr_a, ocr_b = "", ""
+        eff_ta, eff_tb = t_a, t_b
+        if self.ocr.available:
+            if len(t_a) < 24 and compute_image_quality_cues(im_a)[0] < 0.5:
+                eff_ta, ocr_a = self.ocr.augment_title(t_a, im_a)
+            if len(t_b) < 24 and compute_image_quality_cues(im_b)[0] < 0.5:
+                eff_tb, ocr_b = self.ocr.augment_title(t_b, im_b)
+
+        e_i1, e_t1, q_i1, q_t1 = self.encode_single(im_a, eff_ta)
+        e_i2, e_t2, q_i2, q_t2 = self.encode_single(im_b, eff_tb)
 
         t1 = time.perf_counter()
-        ti1 = torch.from_numpy(e_i1[None, :]).to(self.device)
-        ti2 = torch.from_numpy(e_i2[None, :]).to(self.device)
-        tt1 = torch.from_numpy(e_t1[None, :]).to(self.device)
-        tt2 = torch.from_numpy(e_t2[None, :]).to(self.device)
-        tqi1 = torch.from_numpy(self._scale_q_img(q_i1)[None, :]).to(self.device)
-        tqi2 = torch.from_numpy(self._scale_q_img(q_i2)[None, :]).to(self.device)
-        tqt1 = torch.from_numpy(self._scale_q_txt(q_t1)[None, :]).to(self.device)
-        tqt2 = torch.from_numpy(self._scale_q_txt(q_t2)[None, :]).to(self.device)
+        # Part 2B: Multilingual Cross-Encoder + Lexical Alignment
+        ce_info = self.reranker.score_one(eff_ta, eff_tb, symmetric=True)
+        cf_np = _pack_cf(ce_info)[None, :]
 
-        out_nam = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2)
-        p_nam = float(torch.sigmoid(out_nam["logit"]).item())
-        p_img_aux = float(torch.sigmoid(out_nam["logit_img"]).item())
-        p_txt_aux = float(torch.sigmoid(out_nam["logit_txt"]).item())
-        g_img = float(out_nam["g_img"].item())
-        g_txt = float(out_nam["g_txt"].item())
-        g_cross = float(out_nam["g_cross"].item())
+        nam_out = self._run_nampm_batch(
+            e_i1[None, :], e_i2[None, :], e_t1[None, :], e_t2[None, :],
+            q_i1[None, :], q_i2[None, :], q_t1[None, :], q_t2[None, :],
+            cf_np,
+        )
+        p_nam = float(nam_out["prob"][0])
+        p_img_aux = float(nam_out["branch_img_prob"][0])
+        p_txt_aux = float(nam_out["branch_txt_prob"][0])
+        g_img = float(nam_out["g_img"][0])
+        g_txt = float(nam_out["g_txt"][0])
+        g_cross = float(nam_out["g_cross"][0])
+        uncertainty = float(nam_out["uncertainty"][0])
+        disagreement = float(nam_out["disagreement"][0])
 
-        out_naive = self.naive_model(ti1, ti2, tt1, tt2)
+        out_naive = self.naive_model(
+            torch.from_numpy(e_i1[None, :]).to(self.device),
+            torch.from_numpy(e_i2[None, :]).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t1[None, :])).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t2[None, :])).to(self.device),
+        )
         p_naive = float(torch.sigmoid(out_naive["logit"]).item())
 
         cos_img = float(np.dot(e_i1, e_i2))
         cos_txt = float(np.dot(e_t1, e_t2))
+        ood_a = compute_ood_score(e_i1, e_t1, self.proto_img, self.proto_txt)
+        ood_b = compute_ood_score(e_i2, e_t2, self.proto_img, self.proto_txt)
+        pair_ood = round(max(ood_a, ood_b), 4)
+
+        # Part 3: Domain-Agnostic SKU Verification (fused with OCR!)
         sku_audit = verify_sku_consistency(
-            t_a,
-            t_b,
+            t_a, t_b,
             img_a=im_a if q_i1[0] < 0.5 else None,
             img_b=im_b if q_i2[0] < 0.5 else None,
             cos_txt=cos_txt,
             variants_a=variants_a,
             variants_b=variants_b,
+            ocr_a=ocr_a,
+            ocr_b=ocr_b,
         )
 
-        # If a multi-option parent listing matched one of its selectable sub-variants against a single-SKU listing,
-        # re-evaluate NAM-PM with that resolved variant title!
         p_effective = p_nam
         if sku_audit.get("matched_variant") and not sku_audit["has_conflict"]:
-            _, e_t1_v, _, _ = self.encode_single(im_a, sku_audit["effective_title_a"])
-            _, e_t2_v, _, _ = self.encode_single(im_b, sku_audit["effective_title_b"])
-            cos_txt_v = float(np.dot(e_t1_v, e_t2_v))
-            cos_txt = max(cos_txt, cos_txt_v)
-            if cos_txt_v >= 0.52 and cos_img >= 0.52:
-                out_v = self.nampm_model(
-                    ti1, ti2,
-                    torch.from_numpy(e_t1_v[None, :]).to(self.device),
-                    torch.from_numpy(e_t2_v[None, :]).to(self.device),
-                    tqi1, tqi2, tqt1, tqt2,
-                )
-                p_v = float(torch.sigmoid(out_v["logit"]).item())
-                p_effective = max(p_nam, p_v, min(0.92, 0.45 * cos_img + 0.55 * cos_txt_v + 0.12))
+            ce_v = self.reranker.score_one(sku_audit["effective_title_a"], sku_audit["effective_title_b"], symmetric=True)
+            if ce_v["combined_text_prob"] >= 0.50:
+                p_effective = max(p_nam, min(0.92, 0.35 * max(0.50, cos_img) + 0.65 * ce_v["combined_text_prob"] + 0.10))
 
         p_nam_final = apply_sku_calibration(p_effective, sku_audit)
+
+        # Cache pair feature blob for 1-click Human-in-the-Loop feedback + auto-queue if uncertain/OOD
+        blob = pack_pair_feature_dict(e_i1, e_i2, e_t1, e_t2, q_i1, q_i2, q_t1, q_t2, cf_np[0])
+        pair_token = self._cache_pair_for_feedback(t_a or ocr_a, t_b or ocr_b, ocr_a, ocr_b, blob, domain="compare")
+        if uncertainty >= 0.38 or pair_ood >= 0.48 or disagreement >= 0.38:
+            self.lake.log_uncertain_pair(
+                title_a=t_a or ocr_a or "(Sản phẩm A)",
+                title_b=t_b or ocr_b or "(Sản phẩm B)",
+                feat_blob=blob,
+                pred_prob=p_nam_final,
+                uncertainty=uncertainty,
+                ood_score=pair_ood,
+                disagreement=disagreement,
+                ocr_a=ocr_a,
+                ocr_b=ocr_b,
+                domain="compare",
+            )
 
         infer_ms = (time.perf_counter() - t1) * 1000.0
         total_ms = (time.perf_counter() - t0) * 1000.0
 
         return {
+            "pair_token": pair_token,
+            "model_version": self.model_version,
             "nampm": {
                 "prob": round(p_nam_final, 4),
                 "neural_prob": round(p_nam, 4),
@@ -862,7 +1201,12 @@ class WorkbenchEngine:
                 "g_cross": round(g_cross, 4),
                 "branch_img_prob": round(p_img_aux, 4),
                 "branch_txt_prob": round(p_txt_aux, 4),
+                "uncertainty": round(uncertainty, 4),
+                "disagreement": round(disagreement, 4),
+                "ood_score": pair_ood,
+                "is_ood": bool(pair_ood >= 0.48),
             },
+            "cross_encoder": ce_info,
             "sku_audit": {
                 "has_conflict": sku_audit["has_conflict"],
                 "penalty": sku_audit["penalty"],
@@ -884,10 +1228,12 @@ class WorkbenchEngine:
             },
             "processed_a": {
                 "title": t_a if t_a else "(Tiêu đề trống)",
+                "ocr_text": ocr_a,
                 "image": _img_to_data_url(im_a, max_side=420),
             },
             "processed_b": {
                 "title": t_b if t_b else "(Tiêu đề trống)",
+                "ocr_text": ocr_b,
                 "image": _img_to_data_url(im_b, max_side=420),
             },
             "cues_a": _format_cues(q_i1, q_t1),
@@ -902,14 +1248,13 @@ class WorkbenchEngine:
         raw_items: List[Dict[str, Any]],
         also_save_to_catalog: bool = True,
     ) -> Dict[str, Any]:
-        """Directly score ALL visible product cards on a live Shopee/Lazada/Tiki search page against `target`."""
+        """Directly score ALL visible product cards on a live marketplace search page against `target`."""
         t0 = time.perf_counter()
-        target_img = Image.open(target["image_path"]).convert("RGB")
+        target_img = Image.open(target["image_path"]).convert("RGB") if target.get("image_path") and Path(target["image_path"]).exists() else make_missing_image((224, 224))
         target_title = target["title"]
         target_variants = target.get("variants") or []
         e_i1, e_t1, q_i1, q_t1 = self.encode_single(target_img, target_title)
 
-        # Fetch all visible card thumbnails in parallel
         def _fetch(it: Dict[str, Any]):
             t = (it.get("title") or "").strip()
             if not t:
@@ -919,8 +1264,7 @@ class WorkbenchEngine:
                 im = make_missing_image((224, 224))
             return it, im
 
-        fetched = []
-        seen_keys = set()
+        fetched, seen_keys = [], set()
         for it in raw_items[:45]:
             k = ((it.get("title") or "").strip().lower()[:45], (it.get("page_url") or "").strip())
             if k in seen_keys:
@@ -940,42 +1284,51 @@ class WorkbenchEngine:
         imgs = [im for _, im in loaded]
         txts = [(it.get("title") or "").strip() for it, _ in loaded]
         e_i2_np = self.extractor.encode_images(imgs, batch_size=32).astype(np.float32)
+        q_i2_np = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
+        if self.use_v2:
+            for k in range(len(imgs)):
+                if q_i2_np[k, 0] > 0.5:
+                    e_i2_np[k] = 0.0
         if self.multi_txt is not None:
             raw_t = self.multi_txt.encode(txts, batch_size=64, normalize_embeddings=True, convert_to_numpy=True).astype(np.float32)
             e_t2_np = self._center_txt(raw_t)
         else:
             e_t2_np = self.extractor.encode_texts(txts, batch_size=64).astype(np.float32)
-        q_i2_np = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
         q_t2_np = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
 
         B = len(loaded)
-        ti1 = torch.from_numpy(np.repeat(e_i1[None, :], B, axis=0)).to(self.device)
-        tt1 = torch.from_numpy(np.repeat(e_t1[None, :], B, axis=0)).to(self.device)
-        tqi1 = torch.from_numpy(np.repeat(self._scale_q_img(q_i1)[None, :], B, axis=0)).to(self.device)
-        tqt1 = torch.from_numpy(np.repeat(self._scale_q_txt(q_t1)[None, :], B, axis=0)).to(self.device)
+        ce_list = self.reranker.score_pairs([(target_title, t) for t in txts], batch_size=32, symmetric=True)
+        cf_np = np.stack([_pack_cf(c) for c in ce_list], axis=0)
 
-        ti2 = torch.from_numpy(e_i2_np).to(self.device)
-        tt2 = torch.from_numpy(e_t2_np).to(self.device)
-        tqi2 = torch.from_numpy(self._scale_q_img(q_i2_np)).to(self.device)
-        tqt2 = torch.from_numpy(self._scale_q_txt(q_t2_np)).to(self.device)
+        e_i1_rep = np.repeat(e_i1[None, :], B, axis=0)
+        e_t1_rep = np.repeat(e_t1[None, :], B, axis=0)
+        q_i1_rep = np.repeat(q_i1[None, :], B, axis=0)
+        q_t1_rep = np.repeat(q_t1[None, :], B, axis=0)
 
-        out_nam = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2)
-        p_nam = torch.sigmoid(out_nam["logit"]).cpu().numpy()
-        g_img = out_nam["g_img"].cpu().numpy()
-        g_txt = out_nam["g_txt"].cpu().numpy()
-        g_cross = out_nam["g_cross"].cpu().numpy()
-        out_naive = self.naive_model(ti1, ti2, tt1, tt2)
+        nam_out = self._run_nampm_batch(e_i1_rep, e_i2_np, e_t1_rep, e_t2_np, q_i1_rep, q_i2_np, q_t1_rep, q_t2_np, cf_np)
+        p_nam = nam_out["prob"]
+        g_img = nam_out["g_img"]
+        g_txt = nam_out["g_txt"]
+        g_cross = nam_out["g_cross"]
+        unc_arr = nam_out["uncertainty"]
+
+        out_naive = self.naive_model(
+            torch.from_numpy(e_i1_rep).to(self.device),
+            torch.from_numpy(e_i2_np).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t1_rep)).to(self.device),
+            torch.from_numpy(self._center_txt_naive(e_t2_np)).to(self.device),
+        )
         p_naive = torch.sigmoid(out_naive["logit"]).cpu().numpy()
 
         sim_i = e_i2_np @ e_i1
         sim_t = e_t2_np @ e_t1
+        target_ood = compute_ood_score(e_i1, e_t1, self.proto_img, self.proto_txt)
 
         scored = []
         for idx, (it, im) in enumerate(loaded):
             title = txts[idx]
             aud = verify_sku_consistency(
-                target_title,
-                title,
+                target_title, title,
                 img_a=target_img,
                 img_b=im if q_i2_np[idx, 0] < 0.5 else None,
                 cos_txt=float(sim_t[idx]),
@@ -983,9 +1336,20 @@ class WorkbenchEngine:
                 variants_b=it.get("variants") or None,
             )
             p_eff = float(p_nam[idx])
-            if aud.get("matched_variant") and not aud["has_conflict"] and float(sim_i[idx]) >= 0.50:
-                p_eff = max(p_eff, min(0.92, 0.45 * float(sim_i[idx]) + 0.55 * max(0.55, float(sim_t[idx])) + 0.12))
+            if aud.get("matched_variant") and not aud["has_conflict"]:
+                p_eff = max(p_eff, min(0.92, 0.35 * max(0.50, float(sim_i[idx])) + 0.65 * ce_list[idx]["combined_text_prob"] + 0.10))
             p_cal = apply_sku_calibration(p_eff, aud)
+            blob = pack_pair_feature_dict(
+                e_i1, e_i2_np[idx], e_t1, e_t2_np[idx],
+                q_i1, q_i2_np[idx], q_t1, q_t2_np[idx],
+                cf_np[idx],
+            )
+            ptok = self._cache_pair_for_feedback(target_title, title, "", "", blob, domain="live_scan")
+            if float(unc_arr[idx]) >= 0.45:
+                self.lake.log_uncertain_pair(
+                    title_a=target_title, title_b=title, feat_blob=blob,
+                    pred_prob=p_cal, uncertainty=float(unc_arr[idx]), ood_score=target_ood, domain="live_scan",
+                )
             scored.append(
                 {
                     "id": f"live_{idx}",
@@ -1004,6 +1368,10 @@ class WorkbenchEngine:
                     "g_cross": round(float(g_cross[idx]), 4),
                     "cos_img": round(float(sim_i[idx]), 4),
                     "cos_txt": round(float(sim_t[idx]), 4),
+                    "ce_prob": round(float(ce_list[idx]["ce_prob"]), 4),
+                    "uncertainty": round(float(unc_arr[idx]), 4),
+                    "ood_score": round(target_ood, 4),
+                    "pair_token": ptok,
                     "sku_audit": {
                         "has_conflict": aud["has_conflict"],
                         "conflicts": aud["conflicts"],
@@ -1016,9 +1384,10 @@ class WorkbenchEngine:
         scored.sort(key=lambda r: -(r["nampm_prob"] + 0.12 * (r["g_img"] * r["cos_img"] + r["g_txt"] * r["cos_txt"])))
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
+        harvest_res = None
         if also_save_to_catalog:
-            # Also persist newly discovered search-page items into the local catalog in background
-            self.add_clips_batch(raw_items[:25])
+            batch_out = self.add_clips_batch(raw_items[:30], auto_harvest=True)
+            harvest_res = batch_out.get("harvest_detail")
 
         result = {
             "target": {
@@ -1034,10 +1403,18 @@ class WorkbenchEngine:
             "threshold": round(self.nampm_th, 3),
             "naive_threshold": round(self.naive_th, 3),
             "elapsed_ms": elapsed_ms,
+            "harvest_detail": harvest_res,
             "results": scored,
         }
         self.last_scan = result
         return result
+
+    def build_pair_blob_from_titles(self, title_a: str, title_b: str) -> bytes:
+        blank = make_missing_image((224, 224))
+        e_i1, e_t1, q_i1, q_t1 = self.encode_single(blank, title_a)
+        e_i2, e_t2, q_i2, q_t2 = self.encode_single(blank, title_b)
+        ce = self.reranker.score_one(title_a, title_b, symmetric=True)
+        return pack_pair_feature_dict(e_i1, e_i2, e_t1, e_t2, q_i1, q_i2, q_t1, q_t2, _pack_cf(ce))
 
 
 # ==============================================================================
@@ -1060,7 +1437,7 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="NAM-PM Workbench", version="2.0", lifespan=_lifespan)
+app = FastAPI(title="NAM-PM v2 Workbench", version="2.5", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -1087,12 +1464,19 @@ def serve_home():
 @app.get("/api/health")
 def api_health():
     eng = get_engine()
+    lake_stats = eng.lake.get_stats()
     return {
         "status": "ready",
         "device": eng.device,
         "multilingual": eng.multilingual_active,
+        "use_v2": eng.use_v2,
+        "model_version": eng.model_version,
+        "temperature": round(eng.temperature, 4),
+        "cross_encoder_active": eng.reranker.available,
+        "ocr_active": eng.ocr.available,
         "catalog_size": len(eng.catalog_items),
         "clips_count": len(eng.clips),
+        "lake_stats": lake_stats,
         "nampm_threshold": round(eng.nampm_th, 3),
         "naive_threshold": round(eng.naive_th, 3),
         "active_pair": eng.active_pair,
@@ -1110,7 +1494,6 @@ def api_catalog(category: str = "all", q: str = "", limit: int = 36):
         ql = q.strip().lower()
         items = [it for it in items if ql in it["title"].lower() or ql in it["category_label"].lower()]
 
-    # Category counts
     counts: Dict[str, int] = {"all": len(eng.catalog_items)}
     for it in eng.catalog_items:
         counts[it["category"]] = counts.get(it["category"], 0) + 1
@@ -1163,7 +1546,6 @@ async def api_search(
         exclude_id = clip_id
         query_variants = match.get("variants") or None
     elif sample_id:
-        # Use alt_image (second distinct view!) + alt_title to test honest cross-view retrieval!
         match = next((it for it in eng.catalog_items if it["id"] == sample_id), None)
         if match is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy sản phẩm mẫu")
@@ -1179,7 +1561,6 @@ async def api_search(
 
     if img is None:
         if query_title:
-            # Allow text-only query seamlessly by treating image as missing!
             img = make_missing_image((224, 224))
         else:
             raise HTTPException(status_code=400, detail="Cần cung cấp ít nhất một ảnh hoặc tiêu đề sản phẩm")
@@ -1277,13 +1658,12 @@ class ClipIngestPayload(BaseModel):
     source: Optional[str] = "Shopee / Lazada"
     page_url: Optional[str] = ""
     variants: Optional[List[str]] = None
-    slot: Optional[str] = "search"  # "search" | "target" | "A" | "B" | "catalog"
+    slot: Optional[str] = "search"
     add_to_catalog: bool = True
 
 
 @app.post("/api/clips")
 def api_ingest_clip(payload: ClipIngestPayload):
-    """Ingest a live product directly from the Chrome/Edge Extension on Shopee/Lazada/Tiki."""
     eng = get_engine()
     img = _decode_data_url_or_fetch(payload.image_data, payload.image_url)
     if img is None:
@@ -1306,6 +1686,7 @@ def api_ingest_clip(payload: ClipIngestPayload):
         "clip": clip,
         "active_pair": eng.active_pair,
         "active_target": eng.active_target,
+        "lake_stats": eng.lake.get_stats(),
         "workbench_url": f"http://127.0.0.1:8000/?clip={clip['id']}&slot={payload.slot}",
     }
     if payload.slot == "search":
@@ -1335,7 +1716,6 @@ def api_get_target():
 
 @app.post("/api/scan-page")
 def api_scan_live_page(payload: ScanPagePayload):
-    """Compare ALL live product cards on the user's open Shopee/Lazada/Tiki search tab against active_target."""
     eng = get_engine()
     target = eng.active_target
     if payload.target_id:
@@ -1363,14 +1743,8 @@ def api_cluster_benchmark(
     seed: int = Form(42),
     threshold: Optional[float] = Form(None),
 ):
-    """Run 3-stage multimodal graph clustering on a realistic messy multi-marketplace dump."""
     eng = get_engine()
-    records = build_realistic_benchmark_batch(
-        eng,
-        num_products=max(4, min(25, num_products)),
-        noisy_mode=noisy_mode,
-        seed=seed,
-    )
+    records = build_realistic_benchmark_batch(eng, num_products=max(4, min(25, num_products)), noisy_mode=noisy_mode, seed=seed)
     res = run_multimodal_clustering(eng, records, threshold_override=threshold)
     eng.last_cluster_export = res.pop("rows_for_export", [])
     return res
@@ -1378,12 +1752,11 @@ def api_cluster_benchmark(
 
 @app.post("/api/cluster/clips")
 def api_cluster_clips(threshold: Optional[float] = Form(None)):
-    """Cluster all products captured from Shopee/Lazada/Tiki via the Chrome/Edge Extension."""
     eng = get_engine()
     if not eng.clips:
         raise HTTPException(status_code=400, detail="Hộp thư tiện ích chưa có sản phẩm nào để gom cụm.")
     records = []
-    for c in eng.clips[:100]:
+    for c in eng.clips[:150]:
         try:
             im = Image.open(c["image_path"]).convert("RGB")
         except Exception:
@@ -1413,24 +1786,44 @@ def api_cluster_clips(threshold: Optional[float] = Form(None)):
 async def api_cluster_upload(
     file: UploadFile = File(...),
     threshold: Optional[float] = Form(None),
+    ingest_to_lake: bool = Form(True),
 ):
-    """Upload a .csv or .xlsx product table from 2+ marketplaces and run batch NAM-PM clustering."""
     eng = get_engine()
     raw = await file.read()
     try:
-        records = parse_uploaded_table(raw, file.filename or "upload.csv", eng, max_rows=120)
+        records = parse_uploaded_table(raw, file.filename or "upload.csv", eng, max_rows=150)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     if len(records) < 2:
         raise HTTPException(status_code=400, detail="Cần ít nhất 2 dòng sản phẩm hợp lệ trong file để gom cụm.")
     res = run_multimodal_clustering(eng, records, threshold_override=threshold)
     eng.last_cluster_export = res.pop("rows_for_export", [])
+
+    # Also ingest newly uploaded records into Live Data Lake so CSV uploads grow system knowledge!
+    if ingest_to_lake:
+        lake_items = []
+        for r in records[:80]:
+            e_i, e_t, q_i, q_t = eng.encode_single(r["pil_img"], r["title"])
+            ood = compute_ood_score(e_i, e_t, eng.proto_img, eng.proto_txt)
+            eng.lake.ingest_item(
+                item_id=f"csv_{uuid.uuid4().hex[:8]}",
+                title=r["title"],
+                e_img=e_i, e_txt=e_t, q_img=q_i, q_txt=q_t,
+                price=r.get("price_raw", ""),
+                source=r.get("source", "CSV Upload"),
+                page_url=r.get("page_url", ""),
+                category="live_ingested",
+                variants=r.get("variants") or [],
+                ood_score=ood,
+            )
+            lake_items.append({"title": r["title"], "e_img": e_i, "e_txt": e_t, "q_img": q_i, "q_txt": q_t})
+        if len(lake_items) >= 2:
+            res["harvest_detail"] = eng.lake.harvest_weak_pairs(lake_items, eng.reranker, domain="csv_upload", max_pairs=40)
     return res
 
 
 @app.get("/api/cluster/sample-csv")
 def api_cluster_sample_csv():
-    """Download a realistic Vietnamese CSV template (Shopee + Lazada + Tiki) ready for Excel & upload."""
     eng = get_engine()
     data = build_sample_csv_bytes(eng)
     return Response(
@@ -1442,7 +1835,6 @@ def api_cluster_sample_csv():
 
 @app.get("/api/cluster/export-csv")
 def api_cluster_export_csv():
-    """Export the most recent clustering & price-comparison result as Excel-ready UTF-8-BOM CSV."""
     eng = get_engine()
     if not eng.last_cluster_export:
         raise HTTPException(status_code=404, detail="Chưa có kết quả gom cụm nào để xuất file CSV.")
@@ -1460,15 +1852,14 @@ class BatchClipPayload(BaseModel):
 
 @app.post("/api/clips/batch")
 def api_ingest_clips_batch(payload: BatchClipPayload):
-    """Batch-ingest a full Shopee/Lazada/Tiki search results page into the local catalog."""
     eng = get_engine()
-    return eng.add_clips_batch(payload.items)
+    return eng.add_clips_batch(payload.items, auto_harvest=True)
 
 
 @app.get("/api/clips")
 def api_list_clips():
     eng = get_engine()
-    return {"clips": eng.clips, "active_pair": eng.active_pair}
+    return {"clips": eng.clips, "active_pair": eng.active_pair, "lake_stats": eng.lake.get_stats()}
 
 
 @app.delete("/api/clips/{clip_id}")
@@ -1483,6 +1874,203 @@ def api_delete_clip(clip_id: str):
         if eng.active_pair.get(s) == clip_id:
             eng.active_pair[s] = None
     return {"deleted": clip_id, "remaining": len(eng.clips)}
+
+
+# ==============================================================================
+# PART 5: ACTIVE LEARNING & CONTINUAL LEARNING ROUTES
+# ==============================================================================
+
+class FeedbackPayload(BaseModel):
+    label: int  # 1 = same physical product, 0 = different product
+    queue_id: Optional[str] = None
+    pair_token: Optional[str] = None
+    title_a: Optional[str] = ""
+    title_b: Optional[str] = ""
+    domain: Optional[str] = "live"
+    note: Optional[str] = ""
+
+
+@app.post("/api/feedback")
+def api_submit_feedback(payload: FeedbackPayload):
+    """Human-in-the-Loop feedback endpoint for Active & Continual Learning."""
+    eng = get_engine()
+    if payload.queue_id:
+        try:
+            res = eng.lake.submit_feedback(
+                title_a=payload.title_a or "",
+                title_b=payload.title_b or "",
+                label=payload.label,
+                queue_id=payload.queue_id,
+                note=payload.note or "Xác nhận từ hàng đợi Active Learning",
+            )
+            return {**res, "lake_stats": eng.lake.get_stats()}
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+
+    if payload.pair_token and payload.pair_token in eng.pair_cache:
+        cached = eng.pair_cache[payload.pair_token]
+        res = eng.lake.submit_feedback(
+            title_a=cached["title_a"],
+            title_b=cached["title_b"],
+            label=payload.label,
+            feat_blob=cached["feat_blob"],
+            ocr_a=cached["ocr_a"],
+            ocr_b=cached["ocr_b"],
+            domain=cached["domain"],
+            note=payload.note or "Phản hồi trực tiếp từ Workbench",
+        )
+        return {**res, "lake_stats": eng.lake.get_stats()}
+
+    ta = (payload.title_a or "").strip()
+    tb = (payload.title_b or "").strip()
+    if not ta or not tb:
+        raise HTTPException(status_code=400, detail="Cần cung cấp queue_id, pair_token hoặc cả title_a và title_b.")
+    blob = eng.build_pair_blob_from_titles(ta, tb)
+    res = eng.lake.submit_feedback(
+        title_a=ta,
+        title_b=tb,
+        label=payload.label,
+        feat_blob=blob,
+        domain=payload.domain or "manual",
+        note=payload.note or "Phản hồi thủ công",
+    )
+    return {**res, "lake_stats": eng.lake.get_stats()}
+
+
+@app.get("/api/learning/status")
+def api_learning_status():
+    eng = get_engine()
+    return {
+        "use_v2": eng.use_v2,
+        "model_version": eng.model_version,
+        "temperature": round(eng.temperature, 4),
+        "threshold": round(eng.nampm_th, 3),
+        "replay_buffer_ready": REPLAY_BUFFER_PATH.exists(),
+        "stats": eng.lake.get_stats(),
+        "versions": eng.lake.list_versions(limit=10),
+    }
+
+
+@app.get("/api/learning/queue")
+def api_learning_queue(limit: int = 20):
+    eng = get_engine()
+    return {"queue": eng.lake.get_active_learning_queue(limit=max(1, min(50, limit)))}
+
+
+@app.post("/api/learning/queue/{queue_id}/dismiss")
+def api_learning_dismiss(queue_id: str):
+    eng = get_engine()
+    with eng.lake._connect() as conn:
+        conn.execute("UPDATE uncertain_queue SET status = 'dismissed' WHERE queue_id = ?", (queue_id,))
+    return {"dismissed": queue_id, "stats": eng.lake.get_stats()}
+
+
+class HarvestRequestPayload(BaseModel):
+    domain: str = "live_lake"
+    max_pairs: int = 60
+    titles: Optional[List[str]] = None
+
+
+@app.post("/api/learning/harvest")
+def api_learning_harvest(payload: HarvestRequestPayload):
+    """Autonomously harvest high-confidence positive & hard-negative pairs from new Live Data Lake items."""
+    eng = get_engine()
+    if payload.titles:
+        items = []
+        blank = make_missing_image((224, 224))
+        for raw_t in payload.titles[:80]:
+            t = str(raw_t or "").strip()
+            if not t:
+                continue
+            e_i, e_t, q_i, q_t = eng.encode_single(blank, t)
+            ood = compute_ood_score(e_i, e_t, eng.proto_img, eng.proto_txt)
+            eng.lake.ingest_item(
+                item_id=f"seed_{uuid.uuid4().hex[:8]}",
+                title=t, e_img=e_i, e_txt=e_t, q_img=q_i, q_txt=q_t,
+                source="API Seed", category="live_ingested", ood_score=ood,
+            )
+            items.append({"title": t, "e_img": e_i, "e_txt": e_t, "q_img": q_i, "q_txt": q_t})
+    else:
+        items = eng.lake.list_items(limit=300)
+
+    res = eng.lake.harvest_weak_pairs(items, eng.reranker, domain=payload.domain, max_pairs=max(4, min(120, payload.max_pairs)))
+    return {**res, "stats": eng.lake.get_stats()}
+
+
+class ContinualUpdatePayload(BaseModel):
+    epochs: int = 12
+    lr: float = 5e-4
+    min_new_pairs: int = 4
+
+
+@app.post("/api/learning/update")
+def api_learning_update(payload: ContinualUpdatePayload):
+    """Run Continual Incremental Learning (T_new + T0 Replay + EWC Anchor + Regression Gate) and hot-reload!"""
+    eng = get_engine()
+    if not eng.use_v2:
+        raise HTTPException(status_code=400, detail="Cần mô hình NAM-PM v2 để chạy học liên tục.")
+    if not REPLAY_BUFFER_PATH.exists():
+        raise HTTPException(status_code=400, detail="Chưa có bộ đệm hồi tưởng T0 (checkpoints/t0_replay_buffer.npz).")
+
+    res = eng.lake.run_incremental_update(
+        model=eng.nampm_model,
+        scalers=eng.scalers,
+        replay_buffer_path=REPLAY_BUFFER_PATH,
+        device=eng.device,
+        epochs=max(4, min(25, payload.epochs)),
+        lr=payload.lr,
+        min_new_pairs=max(2, payload.min_new_pairs),
+    )
+    if res.get("updated"):
+        eng.model_version = res["version_id"]
+        eng.temperature = float(eng.nampm_model.temperature.item())
+        torch.save(
+            {
+                "arch": "NAMPMv2",
+                "version_id": eng.model_version,
+                "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
+                "threshold": float(eng.nampm_th),
+                "temperature": eng.temperature,
+                "scalers": eng.scalers,
+            },
+            V2_LIVE_CKPT,
+        )
+    res["stats"] = eng.lake.get_stats()
+    res["model_version"] = eng.model_version
+    return res
+
+
+class RollbackPayload(BaseModel):
+    version_id: str
+
+
+@app.post("/api/learning/rollback")
+def api_learning_rollback(payload: RollbackPayload):
+    eng = get_engine()
+    if not eng.use_v2:
+        raise HTTPException(status_code=400, detail="Cần mô hình NAM-PM v2.")
+    if payload.version_id == "base":
+        ck = torch.load(V2_BASE_CKPT, map_location=eng.device, weights_only=False)
+        eng.nampm_model.load_state_dict(ck["state_dict"])
+        eng.nampm_model.eval()
+        eng.model_version = "M8_NAM_PM_v2"
+        eng.temperature = float(eng.nampm_model.temperature.item())
+        if V2_LIVE_CKPT.exists():
+            V2_LIVE_CKPT.unlink()
+        return {"rolled_back_to": "M8_NAM_PM_v2", "temperature": round(eng.temperature, 4)}
+    try:
+        out = eng.lake.rollback_version(eng.nampm_model, payload.version_id, device=eng.device)
+        eng.model_version = payload.version_id
+        eng.temperature = float(eng.nampm_model.temperature.item())
+        return out
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.get("/api/learning/versions")
+def api_learning_versions():
+    eng = get_engine()
+    return {"current_version": eng.model_version, "versions": eng.lake.list_versions(limit=20)}
 
 
 def main() -> None:

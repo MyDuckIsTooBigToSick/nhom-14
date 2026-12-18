@@ -22,7 +22,6 @@ from tqdm import tqdm
 from transformers import CLIPModel, CLIPProcessor
 
 from src.config import CACHE_DIR, CLIP_MODEL_NAME, DATA_DIR, SEED
-from src.data_prep import audit_and_split, load_raw_abo
 from src.noise_engine import (
     compute_image_quality_cues,
     compute_text_quality_cues,
@@ -165,6 +164,8 @@ def build_feature_cache(force: bool = False) -> Path:
         return meta_path
 
     t0 = time.time()
+    from src.data_prep import audit_and_split, load_raw_abo
+
     ltr, ptr, lte, pte, train_images, test_images = load_raw_abo()
     df_train, df_val, df_test, eda_summary = audit_and_split(ltr, ptr, lte, pte, train_images, test_images)
 

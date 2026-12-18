@@ -484,7 +484,9 @@ async function scanLiveSearchPage() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Quét trang thất bại');
 
-    setStatus(`Đã chấm ${data.total_scanned} shop trong ${data.elapsed_ms} ms — tìm thấy ${data.matched_count} shop khớp.`, 'ok');
+    const harv = data.harvest_detail?.harvested_total || 0;
+    const harvNote = harv > 0 ? ` · Tự thu thập ${harv} cặp học mới` : '';
+    setStatus(`Đã chấm ${data.total_scanned} shop trong ${data.elapsed_ms} ms — tìm thấy ${data.matched_count} shop khớp${harvNote}.`, 'ok');
     state.lastWorkbenchUrl = data.workbench_url || `${SERVER_URL}/?mode=live_scan`;
     await chrome.tabs.create({ url: state.lastWorkbenchUrl });
   } catch (err) {
@@ -512,7 +514,9 @@ async function sendBatchToWorkbench() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Không thể nạp hàng loạt');
-    setStatus(`Đã nạp thêm ${data.added} sản phẩm (tổng kho: ${data.catalog_size} SP).`, 'ok');
+    const harv = data.harvested || 0;
+    const harvNote = harv > 0 ? ` · Tự thu thập ${harv} cặp huấn luyện mới` : '';
+    setStatus(`Đã nạp thêm ${data.added} SP vào Live Data Lake (tổng kho: ${data.catalog_size} SP)${harvNote}.`, 'ok');
     await chrome.runtime.sendMessage({ type: 'CLIP_SENT', count: data.clips_count });
     await checkServer();
   } catch (err) {
