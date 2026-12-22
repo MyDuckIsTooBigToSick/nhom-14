@@ -14,15 +14,18 @@ import base64
 import copy
 import csv
 import io
+import ipaddress
 import json
 import os
 import random
+import socket
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -59,6 +62,8 @@ from src.config import (
 from src.cloud_sync import CloudStateSync
 from src.continual_learning import (
     LiveDataLake,
+    apply_precedent_memory,
+    compute_effective_ood,
     compute_ood_score,
     pack_pair_feature_dict,
 )
@@ -74,7 +79,7 @@ from src.noise_engine import (
     corrupt_text,
     make_missing_image,
 )
-from src.packaging_ocr import PackagingOCR
+from src.packaging_ocr import PackagingOCR, should_run_ocr
 
 WEB_UI_DIR = ROOT_DIR / "web_ui"
 VN_DIR = DATA_DIR / "vn_lazada"
@@ -110,14 +115,120 @@ def _img_to_data_url(img: Image.Image, max_side: int = 440) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+# Security guardrails: decompression-bomb cap, bounded downloads/uploads, SSRF protection & URL sanitization
+Image.MAX_IMAGE_PIXELS = 25_000_000
+MAX_IMAGE_FETCH_BYTES = 8 * 1024 * 1024     # 8 MB max remote image fetch
+MAX_IMAGE_UPLOAD_BYTES = 12 * 1024 * 1024   # 12 MB max uploaded image
+MAX_TABLE_UPLOAD_BYTES = 15 * 1024 * 1024   # 15 MB max CSV/XLSX upload
+MAX_BUNDLE_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB max ZIP/DB import (zip-bomb protected)
+
+
+def _sanitize_http_url(raw: Optional[str]) -> str:
+    """Permit ONLY http:// and https:// URLs (blocks javascript:, data:, vbscript:, file:// XSS/SSRF)."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(s)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            return s
+    except Exception:
+        pass
+    return ""
+
+
+def _is_safe_public_url(url: str) -> bool:
+    """SSRF defense: ensure URL uses http(s) and ALL resolved DNS IPs are strictly global/public."""
+    s = _sanitize_http_url(url)
+    if not s:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(s)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in ("localhost", "localhost.localdomain") or host.endswith((".local", ".internal")):
+            return False
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        if port not in (80, 443, 8080, 8443):
+            return False
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        if not infos:
+            return False
+        for info in infos:
+            ip_str = info[4][0]
+            ip = ipaddress.ip_address(ip_str)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_multicast
+                or ip.is_reserved
+                or ip.is_unspecified
+            ):
+                return False
+        return True
+    except Exception:
+        return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block SSRF bypass via HTTP 301/302 redirects to internal/private IP addresses."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_safe_public_url(abs_url):
+            raise urllib.error.URLError("Blocked unsafe redirect target")
+        return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+
+_SAFE_URL_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+
+
+async def _read_upload_limited(upload: UploadFile, max_bytes: int, label: str = "Tệp tải lên") -> bytes:
+    """Read an UploadFile in bounded chunks to prevent memory-exhaustion DoS."""
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(256 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{label} vượt quá giới hạn an toàn ({max_bytes // (1024 * 1024)} MB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _safe_zip_read(zf: zipfile.ZipFile, member_name: str, max_bytes: int = MAX_BUNDLE_UPLOAD_BYTES) -> bytes:
+    """Safely extract a single ZIP member with zip-bomb uncompressed-size guards."""
+    info = zf.getinfo(member_name)
+    if info.file_size > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Nội dung nén '{member_name}' vượt quá giới hạn an toàn ({max_bytes // (1024 * 1024)} MB).",
+        )
+    with zf.open(info, "r") as fp:
+        data = fp.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise HTTPException(status_code=413, detail="Phát hiện file nén vượt ngưỡng an toàn (nghi vấn zip-bomb).")
+    return data
+
+
 def _decode_data_url_or_fetch(image_data: Optional[str], image_url: Optional[str]) -> Optional[Image.Image]:
     if image_data:
         try:
+            if len(image_data) > MAX_IMAGE_UPLOAD_BYTES * 2:
+                return None
             raw = image_data.split(",", 1)[1] if "," in image_data else image_data
-            return Image.open(io.BytesIO(base64.b64decode(raw))).convert("RGB")
+            decoded = base64.b64decode(raw, validate=False)
+            if len(decoded) > MAX_IMAGE_UPLOAD_BYTES:
+                return None
+            return Image.open(io.BytesIO(decoded)).convert("RGB")
         except Exception:
             pass
-    if image_url and image_url.startswith(("http://", "https://")):
+    if image_url and _is_safe_public_url(image_url):
         try:
             ref = "https://shopee.vn/" if ("susercontent" in image_url or "shopee" in image_url) else (
                 "https://www.lazada.vn/" if ("slatic" in image_url or "lazada" in image_url) else ""
@@ -132,8 +243,11 @@ def _decode_data_url_or_fetch(image_data: Optional[str], image_url: Optional[str
             if ref:
                 hdrs["Referer"] = ref
             req = urllib.request.Request(image_url, headers=hdrs)
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                return Image.open(io.BytesIO(resp.read())).convert("RGB")
+            with _SAFE_URL_OPENER.open(req, timeout=5) as resp:
+                raw_bytes = resp.read(MAX_IMAGE_FETCH_BYTES + 1)
+                if len(raw_bytes) > MAX_IMAGE_FETCH_BYTES:
+                    return None
+                return Image.open(io.BytesIO(raw_bytes)).convert("RGB")
         except Exception:
             pass
     return None
@@ -207,7 +321,8 @@ class WorkbenchEngine:
         self.reranker = MultilingualCrossReranker(device=self.device)
         self.ocr = PackagingOCR()
 
-        # Cloud 24/7 State Persistence (auto-restores lake.db & promoted model before loading)
+        # Part 5: Unlimited SQLite Live Data Lake & Continual Learning Manager
+        # Cloud 24/7 State Persistence restores & losslessly merges remote lake.db BEFORE LiveDataLake init
         self.cloud_sync = CloudStateSync(
             lake_db_path=DATA_DIR / "live_lake" / "lake.db",
             live_ckpt_path=V2_LIVE_CKPT,
@@ -216,8 +331,8 @@ class WorkbenchEngine:
         )
         self.cloud_sync.restore_on_startup()
 
-        # Part 5: Unlimited SQLite Live Data Lake & Continual Learning Manager
         self.lake = LiveDataLake()
+        self.cloud_sync.on_remote_merged = self.lake._invalidate_memory_caches
 
         # Load Naive Baseline (v1) for side-by-side comparison
         naive_vn = CHECKPOINT_DIR / "M4_Naive_VN.pt"
@@ -298,6 +413,7 @@ class WorkbenchEngine:
             self.model_version = "M7_NAM_PM_VN_v1"
 
         # Catalog storage (Lazada VN + Unlimited Live Data Lake items!)
+        self._catalog_lock = threading.RLock()
         self.catalog_items: List[Dict[str, Any]] = []
         self.cat_e_img: np.ndarray = np.zeros((0, EMBED_DIM), dtype=np.float32)
         self.cat_e_txt: np.ndarray = np.zeros((0, EMBED_DIM), dtype=np.float32)
@@ -318,16 +434,58 @@ class WorkbenchEngine:
         self._train_lock = threading.Lock()
         self.auto_train_enabled: bool = True
         self.auto_train_delta_pairs: int = 8
-        self._last_auto_train_pairs: int = int(self.lake.get_stats().get("total_new_pairs", 0))
+        st_init = self.lake.get_stats()
+        self._last_auto_train_pairs: int = int(st_init.get("total_new_pairs", 0))
+        self._last_human_pairs_trained: int = int(st_init.get("human_feedback_pairs", 0))
+        self._consecutive_pseudo_promotes: int = 0
+
+    def _promote_shadow_model(self, shadow_model: NAMPMv2, version_id: str) -> None:
+        """Atomically swap live NAM-PM v2 model pointer (zero race conditions during concurrent inference) and persist checkpoint."""
+        shadow_model.eval()
+        self.nampm_model = shadow_model
+        self.model_version = version_id
+        self.temperature = float(shadow_model.temperature.item())
+        tmp_ckpt = V2_LIVE_CKPT.with_suffix(".pt.tmp")
+        torch.save(
+            {
+                "arch": "NAMPMv2",
+                "version_id": self.model_version,
+                "state_dict": {k: v.detach().cpu() for k, v in shadow_model.state_dict().items()},
+                "threshold": float(self.nampm_th),
+                "temperature": self.temperature,
+                "scalers": self.scalers,
+            },
+            tmp_ckpt,
+        )
+        os.replace(tmp_ckpt, V2_LIVE_CKPT)
+
+    def _compute_ood_info(self, e_img: Optional[np.ndarray], e_txt: Optional[np.ndarray]) -> Dict[str, Any]:
+        """Compute dynamic OOD scores using both T0 prototypes and newly mastered LiveDataLake prototypes."""
+        l_img, l_txt = self.lake.get_learned_prototypes()
+        return compute_effective_ood(e_img, e_txt, self.proto_img, self.proto_txt, l_img, l_txt)
 
     def maybe_trigger_auto_retrain(self, min_delta_pairs: Optional[int] = None) -> bool:
-        """Non-blocking background Continual Learning trigger with deepcopy isolation + Regression Gate."""
+        """Non-blocking background Continual Learning trigger with anti-confirmation-bias guard & atomic model swap."""
         if not self.auto_train_enabled or not self.use_v2 or not REPLAY_BUFFER_PATH.exists():
             return False
         delta_req = int(min_delta_pairs if min_delta_pairs is not None else self.auto_train_delta_pairs)
         stats = self.lake.get_stats()
         total_pairs = int(stats.get("total_new_pairs", 0))
-        if total_pairs - self._last_auto_train_pairs < delta_req:
+        n_human = int(stats.get("human_feedback_pairs", 0))
+        has_new_human = n_human > self._last_human_pairs_trained
+
+        # Anti-confirmation-bias scheduling:
+        # - New human feedback triggers quickly (>=4 new pairs) and resets pseudo-only streak.
+        # - Pure teacher_pseudo bursts require larger batch (>=max(delta_req, 12)) and pause after 3 consecutive
+        #   pseudo-only promotions until human review arrives (prevents self-training drift!).
+        if has_new_human:
+            eff_delta = min(delta_req, 4)
+        else:
+            if self._consecutive_pseudo_promotes >= 3:
+                return False
+            eff_delta = max(delta_req, 12)
+
+        if total_pairs - self._last_auto_train_pairs < eff_delta:
             return False
         n_pos = int(stats.get("positive_pairs", 0))
         n_neg = int(stats.get("negative_pairs", 0))
@@ -351,25 +509,17 @@ class WorkbenchEngine:
                     min_new_pairs=4,
                 )
                 if res.get("updated"):
-                    self.nampm_model.load_state_dict(shadow_model.state_dict())
-                    self.nampm_model.eval()
-                    self.model_version = res["version_id"]
-                    self.temperature = float(self.nampm_model.temperature.item())
-                    torch.save(
-                        {
-                            "arch": "NAMPMv2",
-                            "version_id": self.model_version,
-                            "state_dict": {k: v.detach().cpu() for k, v in self.nampm_model.state_dict().items()},
-                            "threshold": float(self.nampm_th),
-                            "temperature": self.temperature,
-                            "scalers": self.scalers,
-                        },
-                        V2_LIVE_CKPT,
-                    )
+                    self._promote_shadow_model(shadow_model, res["version_id"])
+                    if has_new_human:
+                        self._last_human_pairs_trained = n_human
+                        self._consecutive_pseudo_promotes = 0
+                    else:
+                        self._consecutive_pseudo_promotes += 1
                     print(
                         f"[AutoLearn] Promoted {self.model_version} "
                         f"(T0 AUC {res['t0_before']['auc']}->{res['t0_after']['auc']}, "
-                        f"Tnew F1 {res['tnew_before']['f1']}->{res['tnew_after']['f1']})",
+                        f"Tnew F1 {res['tnew_before']['f1']}->{res['tnew_after']['f1']}, "
+                        f"holdout={res.get('used_internal_holdout')})",
                         flush=True,
                     )
                     self.cloud_sync.schedule_sync(reason=f"promote_{self.model_version}", immediate=True)
@@ -537,11 +687,23 @@ class WorkbenchEngine:
             print(f"[Workbench] Saved catalog index cache to {cache_path.name}.")
 
     def _append_catalog_vector(self, meta: Dict[str, Any], e_i: np.ndarray, e_t: np.ndarray, q_i: np.ndarray, q_t: np.ndarray) -> None:
-        self.catalog_items.append(meta)
-        self.cat_e_img = np.vstack([self.cat_e_img, e_i[None, :]]) if len(self.cat_e_img) else e_i[None, :]
-        self.cat_e_txt = np.vstack([self.cat_e_txt, e_t[None, :]]) if len(self.cat_e_txt) else e_t[None, :]
-        self.cat_q_img = np.vstack([self.cat_q_img, q_i[None, :]]) if len(self.cat_q_img) else q_i[None, :]
-        self.cat_q_txt = np.vstack([self.cat_q_txt, q_t[None, :]]) if len(self.cat_q_txt) else q_t[None, :]
+        with self._catalog_lock:
+            self.catalog_items.append(meta)
+            self.cat_e_img = np.vstack([self.cat_e_img, e_i[None, :]]) if len(self.cat_e_img) else e_i[None, :]
+            self.cat_e_txt = np.vstack([self.cat_e_txt, e_t[None, :]]) if len(self.cat_e_txt) else e_t[None, :]
+            self.cat_q_img = np.vstack([self.cat_q_img, q_i[None, :]]) if len(self.cat_q_img) else q_i[None, :]
+            self.cat_q_txt = np.vstack([self.cat_q_txt, q_t[None, :]]) if len(self.cat_q_txt) else q_t[None, :]
+
+    def _snapshot_catalog(self) -> Tuple[List[Dict[str, Any]], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Thread-safe atomic snapshot of catalog metadata and embedding matrices for lock-free concurrent search."""
+        with self._catalog_lock:
+            return (
+                list(self.catalog_items),
+                self.cat_e_img,
+                self.cat_e_txt,
+                self.cat_q_img,
+                self.cat_q_txt,
+            )
 
     def _index_existing_clips(self) -> None:
         existing_ids = {it["id"] for it in self.catalog_items}
@@ -642,7 +804,7 @@ class WorkbenchEngine:
         add_to_catalog: bool = True,
     ) -> Dict[str, Any]:
         clean_title = (title or "Sản phẩm chưa có tiêu đề").strip()
-        clean_url = (page_url or "").strip()
+        clean_url = _sanitize_http_url(page_url)
         clean_price = (price or "").strip()
         clean_source = (source or "Trình duyệt").strip()
         clean_variants = [str(v).strip() for v in (variants or []) if str(v).strip()][:20]
@@ -748,10 +910,11 @@ class WorkbenchEngine:
         save_to_inbox: bool = True,
     ) -> Dict[str, Any]:
         """Parallel-fetch images, persist unlimited batch into Live Data Lake, and auto-harvest training pairs."""
-        existing_keys = {(c["title"].strip().lower(), c.get("page_url", "").strip()) for c in self.clips}
-        for c in self.catalog_items:
-            if c.get("category") in ("extension_clip", "live_ingested"):
-                existing_keys.add((c["title"].strip().lower(), c.get("page_url", "").strip()))
+        with self._catalog_lock:
+            existing_keys = {(c["title"].strip().lower(), c.get("page_url", "").strip()) for c in self.clips}
+            for c in self.catalog_items:
+                if c.get("category") in ("extension_clip", "live_ingested"):
+                    existing_keys.add((c["title"].strip().lower(), c.get("page_url", "").strip()))
         to_fetch = []
         for it in raw_items[:45]:
             t = (it.get("title") or "").strip()
@@ -791,7 +954,7 @@ class WorkbenchEngine:
                 "title": title,
                 "price": (it.get("price") or "").strip(),
                 "source": (it.get("source") or "Trình duyệt").strip(),
-                "page_url": (it.get("page_url") or "").strip(),
+                "page_url": _sanitize_http_url(it.get("page_url")),
                 "image_url": f"/clipped-img/{fname}",
                 "image_path": str(fpath),
                 "category": "extension_clip",
@@ -816,9 +979,10 @@ class WorkbenchEngine:
         q_t = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
 
         if save_to_inbox:
-            for rec in reversed(new_records):
-                self.clips.insert(0, rec)
-            self._save_clips()
+            with self._catalog_lock:
+                for rec in reversed(new_records):
+                    self.clips.insert(0, rec)
+                self._save_clips()
 
         lake_batch_items = []
         for idx, rec in enumerate(new_records):
@@ -891,14 +1055,16 @@ class WorkbenchEngine:
         tqt1 = torch.from_numpy(self._scale_q_txt(q_t1)).to(self.device)
         tqt2 = torch.from_numpy(self._scale_q_txt(q_t2)).to(self.device)
 
+        # Capture current model pointer once so atomic hot-swap mid-request never mixes weights
+        model_ref = self.nampm_model
         if self.use_v2:
             tcf = torch.from_numpy(cf).to(self.device) if cf is not None else None
-            out = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2, tcf)
+            out = model_ref(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2, tcf)
             probs = out["prob"].cpu().numpy()
             unc = out["uncertainty"].cpu().numpy()
             dis = out["disagreement"].cpu().numpy()
         else:
-            out = self.nampm_model(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2)
+            out = model_ref(ti1, ti2, tt1, tt2, tqi1, tqi2, tqt1, tqt2)
             probs = torch.sigmoid(out["logit"]).cpu().numpy()
             p_cl = np.clip(probs, 1e-6, 1.0 - 1e-6)
             unc = -(p_cl * np.log(p_cl) + (1.0 - p_cl) * np.log(1.0 - p_cl)) / 0.69314718
@@ -934,25 +1100,26 @@ class WorkbenchEngine:
             im_q, _ = corrupt_image(im_q, rng, mode=img_noise, severity=0.85)
         txt_q = _apply_noise_text((query_title or "").strip(), txt_noise, rng)
 
-        # Packaging OCR rescue ONLY when title is missing or very short/vague (<24 chars)
-        # Never pollute a full product title with marketplace sale-banner OCR!
+        # Packaging OCR rescue via smart Information-Density trigger (short OR long spam-heavy vague titles!)
         ocr_q = ""
         eff_txt_q = txt_q
-        if self.ocr.available and compute_image_quality_cues(im_q)[0] < 0.5 and len(txt_q) < 24:
+        if self.ocr.available and should_run_ocr(txt_q, img_missing=bool(compute_image_quality_cues(im_q)[0] > 0.5)):
             eff_txt_q, ocr_q = self.ocr.augment_title(txt_q, im_q)
 
         e_i, e_t, q_i, q_t = self.encode_single(im_q, eff_txt_q)
-        query_ood = compute_ood_score(e_i, e_t, self.proto_img, self.proto_txt)
+        ood_info = self._compute_ood_info(e_i, e_t)
+        query_ood = ood_info["effective_ood"]
         t_enc = (time.perf_counter() - t0) * 1000.0
 
-        # Stage 1: Hybrid 3-Channel Retrieval (Visual + Dynamically-Centered Text + Fast Canonical Lexical Recall)
-        # Subtracting live catalog mean ONLY in Stage 1 removes mCLIP anisotropy across all domains without distorting Stage 2!
+        # Stage 1: Thread-safe atomic snapshot + Hybrid 3-Channel Retrieval (Visual + Dynamically-Centered Text + Fast Canonical Lexical Recall)
         t1 = time.perf_counter()
-        sim_i = self.cat_e_img @ e_i
-        sim_t = self.cat_e_txt @ e_t
-        if len(self.cat_e_txt) > 2 and float(np.linalg.norm(e_t)) > 1e-5:
-            mu_live = self.cat_e_txt.mean(axis=0)
-            cat_c = self.cat_e_txt - mu_live
+        cat_items, cat_e_img, cat_e_txt, cat_q_img, cat_q_txt = self._snapshot_catalog()
+        n_cat = len(cat_items)
+        sim_i = cat_e_img @ e_i if n_cat else np.zeros((0,), dtype=np.float32)
+        sim_t = cat_e_txt @ e_t if n_cat else np.zeros((0,), dtype=np.float32)
+        if len(cat_e_txt) > 2 and float(np.linalg.norm(e_t)) > 1e-5:
+            mu_live = cat_e_txt.mean(axis=0)
+            cat_c = cat_e_txt - mu_live
             cat_c = cat_c / np.maximum(np.linalg.norm(cat_c, axis=-1, keepdims=True), 1e-8)
             q_c = e_t - mu_live
             q_c = q_c / max(float(np.linalg.norm(q_c)), 1e-8)
@@ -961,12 +1128,11 @@ class WorkbenchEngine:
             sim_t_retr = sim_t
 
         # Fast canonical lexical recall (<2ms across 1,500 items): rescues SKU codes buried inside spam + banner noise!
-        n_cat = len(self.catalog_items)
         sim_lex = np.zeros((n_cat,), dtype=np.float32)
         q_canon = canonicalize_vn_title(eff_txt_q)
         q_toks = {t for t in q_canon.split() if len(t) >= 2}
         if q_toks:
-            for ci_idx, it in enumerate(self.catalog_items):
+            for ci_idx, it in enumerate(cat_items):
                 c_toks = it.get("_canon_toks")
                 if c_toks is None:
                     c_toks = {t for t in canonicalize_vn_title(it["title"]).split() if len(t) >= 2}
@@ -996,7 +1162,7 @@ class WorkbenchEngine:
                 ii = int(idx)
                 if ii in seen_c:
                     continue
-                if exclude_id and self.catalog_items[ii]["id"] == exclude_id:
+                if exclude_id and cat_items[ii]["id"] == exclude_id:
                     continue
                 seen_c.add(ii)
                 pool_idx.append(ii)
@@ -1010,7 +1176,7 @@ class WorkbenchEngine:
         # Stage 2: Multilingual Cross-Encoder + Batched NAM-PM v2 + Naive Baseline
         t2 = time.perf_counter()
         B = len(cand_idx)
-        cand_titles = [self.catalog_items[c]["title"] for c in cand_idx]
+        cand_titles = [cat_items[c]["title"] for c in cand_idx]
         ce_list = self.reranker.score_pairs([(eff_txt_q, ct) for ct in cand_titles], batch_size=32, symmetric=True)
         cf_np = np.stack([_pack_cf(c) for c in ce_list], axis=0) if B > 0 else np.zeros((0, 6), dtype=np.float32)
 
@@ -1018,10 +1184,10 @@ class WorkbenchEngine:
         e_t1_np = np.repeat(e_t[None, :], B, axis=0)
         q_i1_np = np.repeat(q_i[None, :], B, axis=0)
         q_t1_np = np.repeat(q_t[None, :], B, axis=0)
-        e_i2_np = self.cat_e_img[cand_idx]
-        e_t2_np = self.cat_e_txt[cand_idx]
-        q_i2_np = self.cat_q_img[cand_idx]
-        q_t2_np = self.cat_q_txt[cand_idx]
+        e_i2_np = cat_e_img[cand_idx]
+        e_t2_np = cat_e_txt[cand_idx]
+        q_i2_np = cat_q_img[cand_idx]
+        q_t2_np = cat_q_txt[cand_idx]
 
         nam_out = self._run_nampm_batch(e_i1_np, e_i2_np, e_t1_np, e_t2_np, q_i1_np, q_i2_np, q_t1_np, q_t2_np, cf_np)
         p_nam = nam_out["prob"]
@@ -1040,16 +1206,18 @@ class WorkbenchEngine:
         p_naive = torch.sigmoid(out_naive["logit"]).cpu().numpy()
         t_stage2 = (time.perf_counter() - t2) * 1000.0
 
-        # Stage 3: Domain-Agnostic SKU Attribute & Packaging Audit
+        # Stage 3: Domain-Agnostic SKU Attribute, Learned Brands & Episodic Memory Audit
         cand_cos_i = sim_i[cand_idx]
         cand_cos_t = sim_t[cand_idx]
         qca_sim = g_img * cand_cos_i + g_txt * cand_cos_t
+        learned_brands = self.lake.discover_emerging_brands()
 
         calibrated_p = np.zeros(B, dtype=np.float32)
         audits: List[Dict[str, Any]] = []
+        precedents: List[Dict[str, Any]] = []
         for k_i in range(B):
             c_idx = cand_idx[k_i]
-            meta = self.catalog_items[c_idx]
+            meta = cat_items[c_idx]
             cand_im = None
             if float(p_nam[k_i]) >= 0.30 and meta.get("image_path") and Path(meta["image_path"]).exists():
                 try:
@@ -1066,13 +1234,19 @@ class WorkbenchEngine:
                 variants_b=meta.get("variants") or None,
                 ocr_a=ocr_q,
                 ocr_b=meta.get("ocr_text", ""),
+                learned_brands=learned_brands,
             )
             audits.append(aud)
             p_eff = float(p_nam[k_i])
             if aud.get("matched_variant") and not aud["has_conflict"]:
                 ce_v = self.reranker.score_one(aud["effective_title_a"], aud["effective_title_b"])
                 p_eff = max(p_eff, min(0.92, 0.40 * max(0.50, float(cand_cos_i[k_i])) + 0.60 * ce_v["combined_text_prob"] + 0.10))
-            calibrated_p[k_i] = apply_sku_calibration(p_eff, aud)
+            p_c = apply_sku_calibration(p_eff, aud)
+            prec = self.lake.recall_precedent(e_t, e_t2_np[k_i], eff_txt_q, meta["title"])
+            if prec.get("matched"):
+                p_c = apply_precedent_memory(p_c, prec, has_sku_conflict=aud["has_conflict"])
+            precedents.append(prec)
+            calibrated_p[k_i] = p_c
 
         rank_score = calibrated_p + 0.12 * qca_sim
         rank_order = np.argsort(-rank_score)[:top_k]
@@ -1080,7 +1254,7 @@ class WorkbenchEngine:
         for rank_pos, r_i in enumerate(rank_order):
             ri = int(r_i)
             c_idx = cand_idx[ri]
-            meta = self.catalog_items[c_idx]
+            meta = cat_items[c_idx]
             prob_neural = float(p_nam[ri])
             prob_n = float(calibrated_p[ri])
             prob_v = float(p_naive[ri])
@@ -1134,7 +1308,10 @@ class WorkbenchEngine:
                     "lexical_score": round(float(ce_list[ri]["lexical_score"]), 4),
                     "uncertainty": round(unc_v, 4),
                     "ood_score": round(query_ood, 4),
+                    "t0_ood_score": round(ood_info["t0_ood"], 4),
+                    "domain_mastered": ood_info["domain_mastered"],
                     "is_ood": bool(query_ood >= 0.48),
+                    "precedent_recall": precedents[ri] if precedents[ri].get("matched") else None,
                     "pair_token": ptok,
                     "sku_audit": {
                         "has_conflict": aud["has_conflict"],
@@ -1153,6 +1330,8 @@ class WorkbenchEngine:
                 "img_noise": img_noise,
                 "txt_noise": txt_noise,
                 "ood_score": round(query_ood, 4),
+                "t0_ood_score": round(ood_info["t0_ood"], 4),
+                "domain_mastered": ood_info["domain_mastered"],
                 "is_ood": bool(query_ood >= 0.48),
                 "cues": _format_cues(q_i, q_t),
             },
@@ -1194,14 +1373,13 @@ class WorkbenchEngine:
         t_a = (title_a or "").strip()
         t_b = _apply_noise_text((title_b or "").strip(), txt_b_noise, rng)
 
-        # Part 2A: Selective Packaging OCR (only augment title when title is missing or short/vague <24 chars;
-        # prevents promo banners on full-title thumbnails from polluting clean Vietnamese text!)
+        # Part 2A: Smart Information-Density Packaging OCR (runs on missing, short, OR long spam-heavy vague titles!)
         ocr_a, ocr_b = "", ""
         eff_ta, eff_tb = t_a, t_b
         if self.ocr.available:
-            if len(t_a) < 24 and compute_image_quality_cues(im_a)[0] < 0.5:
+            if should_run_ocr(t_a, img_missing=bool(compute_image_quality_cues(im_a)[0] > 0.5)):
                 eff_ta, ocr_a = self.ocr.augment_title(t_a, im_a)
-            if len(t_b) < 24 and compute_image_quality_cues(im_b)[0] < 0.5:
+            if should_run_ocr(t_b, img_missing=bool(compute_image_quality_cues(im_b)[0] > 0.5)):
                 eff_tb, ocr_b = self.ocr.augment_title(t_b, im_b)
 
         e_i1, e_t1, q_i1, q_t1 = self.encode_single(im_a, eff_ta)
@@ -1236,11 +1414,14 @@ class WorkbenchEngine:
 
         cos_img = float(np.dot(e_i1, e_i2))
         cos_txt = float(np.dot(e_t1, e_t2))
-        ood_a = compute_ood_score(e_i1, e_t1, self.proto_img, self.proto_txt)
-        ood_b = compute_ood_score(e_i2, e_t2, self.proto_img, self.proto_txt)
-        pair_ood = round(max(ood_a, ood_b), 4)
+        ood_info_a = self._compute_ood_info(e_i1, e_t1)
+        ood_info_b = self._compute_ood_info(e_i2, e_t2)
+        pair_ood = round(max(ood_info_a["effective_ood"], ood_info_b["effective_ood"]), 4)
+        pair_t0_ood = round(max(ood_info_a["t0_ood"], ood_info_b["t0_ood"]), 4)
+        pair_domain_mastered = bool(ood_info_a["domain_mastered"] or ood_info_b["domain_mastered"])
 
-        # Part 3: Domain-Agnostic SKU Verification (fused with OCR!)
+        # Part 3: Domain-Agnostic SKU Verification (fused with OCR + Zero-Shot & Learned Brands!)
+        learned_brands = self.lake.discover_emerging_brands()
         sku_audit = verify_sku_consistency(
             t_a, t_b,
             img_a=im_a if q_i1[0] < 0.5 else None,
@@ -1250,6 +1431,7 @@ class WorkbenchEngine:
             variants_b=variants_b,
             ocr_a=ocr_a,
             ocr_b=ocr_b,
+            learned_brands=learned_brands,
         )
 
         p_effective = p_nam
@@ -1259,6 +1441,11 @@ class WorkbenchEngine:
                 p_effective = max(p_nam, min(0.92, 0.35 * max(0.50, cos_img) + 0.65 * ce_v["combined_text_prob"] + 0.10))
 
         p_nam_final = apply_sku_calibration(p_effective, sku_audit)
+
+        # Instant 1-Shot Episodic Memory Recall from Human-Verified Precedents
+        precedent = self.lake.recall_precedent(e_t1, e_t2, t_a or eff_ta, t_b or eff_tb)
+        if precedent.get("matched"):
+            p_nam_final = apply_precedent_memory(p_nam_final, precedent, has_sku_conflict=sku_audit["has_conflict"])
 
         # Cache pair feature blob for 1-click Human-in-the-Loop feedback + auto-queue if uncertain/OOD
         blob = pack_pair_feature_dict(e_i1, e_i2, e_t1, e_t2, q_i1, q_i2, q_t1, q_t2, cf_np[0])
@@ -1296,8 +1483,11 @@ class WorkbenchEngine:
                 "uncertainty": round(uncertainty, 4),
                 "disagreement": round(disagreement, 4),
                 "ood_score": pair_ood,
+                "t0_ood_score": pair_t0_ood,
+                "domain_mastered": pair_domain_mastered,
                 "is_ood": bool(pair_ood >= 0.48),
             },
+            "precedent_recall": precedent if precedent.get("matched") else None,
             "cross_encoder": ce_info,
             "sku_audit": {
                 "has_conflict": sku_audit["has_conflict"],
@@ -1415,7 +1605,8 @@ class WorkbenchEngine:
 
         sim_i = e_i2_np @ e_i1
         sim_t = e_t2_np @ e_t1
-        target_ood = compute_ood_score(e_i1, e_t1, self.proto_img, self.proto_txt)
+        target_ood = self._compute_ood_info(e_i1, e_t1)["effective_ood"]
+        learned_brands = self.lake.discover_emerging_brands()
 
         scored = []
         lake_items_added = 0
@@ -1430,6 +1621,7 @@ class WorkbenchEngine:
                 cos_txt=float(sim_t[idx]),
                 variants_a=target_variants,
                 variants_b=it.get("variants") or None,
+                learned_brands=learned_brands,
             )
             p_eff = float(p_nam[idx])
             ce_p = float(ce_list[idx]["ce_prob"])
@@ -1449,6 +1641,9 @@ class WorkbenchEngine:
                     p_eff = max(p_eff, min(0.86, 0.55 * comb_txt_p + 0.35 * max(0.45, cos_i_val) + 0.08))
 
             p_cal = apply_sku_calibration(p_eff, aud)
+            prec = self.lake.recall_precedent(e_t1, e_t2_np[idx], target_title, title)
+            if prec.get("matched"):
+                p_cal = apply_precedent_memory(p_cal, prec, has_sku_conflict=aud["has_conflict"])
             is_exact = bool((not aud["has_conflict"]) and p_cal >= min(0.44, self.nampm_th))
             is_similar = bool(
                 (not is_exact)
@@ -1637,12 +1832,70 @@ async def _lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="NAM-PM v2 Workbench", version="2.5", lifespan=_lifespan)
+# Scoped CORS: allows local Workbench, Chrome/Edge extensions, Shopee/Lazada/Tiki overlays, HF Spaces & team tunnels
+# while blocking arbitrary untrusted third-party websites from forging cross-origin mutating requests.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=(
+        r"^(https?://(127\.0\.0\.1|localhost)(:\d+)?|"
+        r"(chrome|moz)-extension://[a-z0-9-]+|"
+        r"https://([a-z0-9-]+\.)?(shopee\.vn|lazada\.vn|tiki\.vn|hf\.space|huggingface\.co|trycloudflare\.com|ngrok-free\.app))$"
+    ),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-API-Key", "Accept"],
 )
+
+
+# Optional team API key guard (activated when NAMPM_API_KEY env var is set) + Sliding-Window Rate Limiter + Security Headers
+_PROTECTED_MUTATING_PREFIXES = ("/api/learning/", "/api/feedback", "/api/clips")
+_HEAVY_MUTATING_PATHS = ("/api/learning/update", "/api/learning/auto-cycle", "/api/learning/import-bundle", "/api/learning/rollback")
+_RATE_BUCKETS: Dict[str, deque] = {}
+_RATE_LOCK = threading.Lock()
+
+
+@app.middleware("http")
+async def _security_and_rate_guard(request: Request, call_next):
+    path = request.url.path
+    method = request.method.upper()
+
+    # 1. Optional team shared API Key on mutating routes (activated whenever NAMPM_API_KEY is configured)
+    required_key = os.environ.get("NAMPM_API_KEY", "").strip()
+    if required_key and method in ("POST", "DELETE", "PUT", "PATCH"):
+        if any(path.startswith(p) for p in _PROTECTED_MUTATING_PREFIXES):
+            provided = (request.headers.get("x-api-key") or request.query_params.get("api_key") or "").strip()
+            if provided != required_key:
+                return JSONResponse(
+                    {"detail": "Thiếu hoặc sai X-API-Key (server đang bật chế độ bảo vệ NAMPM_API_KEY)."},
+                    status_code=401,
+                )
+
+    # 2. Lightweight per-IP sliding-window rate limiter for remote public traffic (never throttles localhost/tests)
+    rl_enabled = os.environ.get("NAMPM_RATE_LIMIT_ENABLED", "1").strip().lower() not in ("0", "false", "off")
+    client_host = (request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else ""))
+    is_local_client = client_host in ("", "127.0.0.1", "::1", "localhost", "testclient")
+    if rl_enabled and (not is_local_client) and method in ("POST", "DELETE", "PUT", "PATCH"):
+        is_heavy = any(path.startswith(hp) for hp in _HEAVY_MUTATING_PATHS)
+        limit = 20 if is_heavy else 120
+        bucket_key = f"{client_host}:{'heavy' if is_heavy else 'write'}"
+        now_ts = time.monotonic()
+        with _RATE_LOCK:
+            dq = _RATE_BUCKETS.setdefault(bucket_key, deque())
+            while dq and (now_ts - dq[0]) > 60.0:
+                dq.popleft()
+            if len(dq) >= limit:
+                return JSONResponse(
+                    {"detail": "Quá nhiều yêu cầu trong 1 phút. Vui lòng chờ giây lát rồi thử lại."},
+                    status_code=429,
+                )
+            dq.append(now_ts)
+
+    response = await call_next(request)
+    # 3. Standard security headers (HF Spaces iframe-compatible!)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    return response
 
 
 if VN_IMG_DIR.exists():
@@ -1742,8 +1995,11 @@ async def api_search(
     exclude_id: Optional[str] = None
 
     if file is not None and file.filename:
-        raw = await file.read()
-        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        raw = await _read_upload_limited(file, MAX_IMAGE_UPLOAD_BYTES, "Ảnh tìm kiếm")
+        try:
+            img = Image.open(io.BytesIO(raw)).convert("RGB")
+        except Exception:
+            raise HTTPException(status_code=400, detail="File ảnh tải lên không hợp lệ hoặc bị hỏng.")
         query_variants: Optional[List[str]] = None
     elif clip_id:
         match = next((c for c in eng.clips if c["id"] == clip_id), None)
@@ -1822,7 +2078,11 @@ async def api_compare(
         tx = (title_val or "").strip()
         vs = _parse_variants_field(var_str)
         if file_obj is not None and file_obj.filename:
-            im = Image.open(io.BytesIO(await file_obj.read())).convert("RGB")
+            raw_im = await _read_upload_limited(file_obj, MAX_IMAGE_UPLOAD_BYTES, "Ảnh so sánh")
+            try:
+                im = Image.open(io.BytesIO(raw_im)).convert("RGB")
+            except Exception:
+                raise HTTPException(status_code=400, detail="File ảnh so sánh không hợp lệ hoặc bị hỏng.")
         elif clip_id:
             m = next((c for c in eng.clips if c["id"] == clip_id), None)
             if m:
@@ -1890,6 +2150,7 @@ def api_ingest_clip(payload: ClipIngestPayload, request: Request):
         eng.active_target = clip
     if payload.slot in ("A", "B"):
         eng.active_pair[payload.slot] = clip["id"]
+    eng.cloud_sync.schedule_sync(reason="add_clip")
 
     resp: Dict[str, Any] = {
         "clip": clip,
@@ -2148,7 +2409,7 @@ async def api_cluster_upload(
     ingest_to_lake: bool = Form(True),
 ):
     eng = get_engine()
-    raw = await file.read()
+    raw = await _read_upload_limited(file, MAX_TABLE_UPLOAD_BYTES, "Bảng CSV/Excel")
     try:
         records = parse_uploaded_table(raw, file.filename or "upload.csv", eng, max_rows=150)
     except ValueError as exc:
@@ -2170,7 +2431,7 @@ async def api_cluster_upload(
                 e_img=e_i, e_txt=e_t, q_img=q_i, q_txt=q_t,
                 price=r.get("price_raw", ""),
                 source=r.get("source", "CSV Upload"),
-                page_url=r.get("page_url", ""),
+                page_url=_sanitize_http_url(r.get("page_url", "")),
                 category="live_ingested",
                 variants=r.get("variants") or [],
                 ood_score=ood,
@@ -2178,6 +2439,8 @@ async def api_cluster_upload(
             lake_items.append({"title": r["title"], "e_img": e_i, "e_txt": e_t, "q_img": q_i, "q_txt": q_t})
         if len(lake_items) >= 2:
             res["harvest_detail"] = eng.lake.harvest_weak_pairs(lake_items, eng.reranker, domain="csv_upload", max_pairs=40)
+        if lake_items:
+            eng.cloud_sync.schedule_sync(reason="cluster_csv_upload")
     return res
 
 
@@ -2219,7 +2482,7 @@ def api_ingest_clips_batch(payload: BatchClipPayload):
         save_to_inbox=not payload.passive_lake_only,
     )
     out["auto_retrain_triggered"] = eng.maybe_trigger_auto_retrain()
-    if out.get("added", 0) > 0 or out.get("harvest", {}).get("pairs_added", 0) > 0:
+    if out.get("added", 0) > 0 or out.get("harvested", 0) > 0:
         eng.cloud_sync.schedule_sync(reason="batch_ingest")
     return out
 
@@ -2233,15 +2496,17 @@ def api_list_clips():
 @app.delete("/api/clips/{clip_id}")
 def api_delete_clip(clip_id: str):
     eng = get_engine()
-    before = len(eng.clips)
-    eng.clips = [c for c in eng.clips if c["id"] != clip_id]
-    if len(eng.clips) == before:
-        raise HTTPException(status_code=404, detail="Không tìm thấy mục cần xóa")
-    eng._save_clips()
-    for s in ("A", "B"):
-        if eng.active_pair.get(s) == clip_id:
-            eng.active_pair[s] = None
-    return {"deleted": clip_id, "remaining": len(eng.clips)}
+    with eng._catalog_lock:
+        before = len(eng.clips)
+        eng.clips = [c for c in eng.clips if c["id"] != clip_id]
+        if len(eng.clips) == before:
+            raise HTTPException(status_code=404, detail="Không tìm thấy mục cần xóa")
+        eng._save_clips()
+        for s in ("A", "B"):
+            if eng.active_pair.get(s) == clip_id:
+                eng.active_pair[s] = None
+        remaining = len(eng.clips)
+    return {"deleted": clip_id, "remaining": remaining}
 
 
 # ==============================================================================
@@ -2272,6 +2537,7 @@ def api_submit_feedback(payload: FeedbackPayload):
                 note=payload.note or "Xác nhận từ hàng đợi Active Learning",
             )
             auto_started = eng.maybe_trigger_auto_retrain()
+            eng.cloud_sync.schedule_sync(reason="feedback_queue")
             return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -2289,6 +2555,7 @@ def api_submit_feedback(payload: FeedbackPayload):
             note=payload.note or "Phản hồi trực tiếp từ Workbench",
         )
         auto_started = eng.maybe_trigger_auto_retrain()
+        eng.cloud_sync.schedule_sync(reason="feedback_pair")
         return {**res, "lake_stats": eng.lake.get_stats(), "auto_retrain_triggered": auto_started}
 
     ta = (payload.title_a or "").strip()
@@ -2314,6 +2581,8 @@ def api_learning_status():
     eng = get_engine()
     st = eng.lake.get_stats()
     delta_done = max(0, int(st.get("total_new_pairs", 0)) - eng._last_auto_train_pairs)
+    l_img, l_txt = eng.lake.get_learned_prototypes()
+    learned_brands = eng.lake.discover_emerging_brands()
     return {
         "use_v2": eng.use_v2,
         "model_version": eng.model_version,
@@ -2324,6 +2593,11 @@ def api_learning_status():
         "auto_train_delta_pairs": eng.auto_train_delta_pairs,
         "auto_train_in_progress": eng._train_lock.locked(),
         "pairs_since_last_auto_train": delta_done,
+        "consecutive_pseudo_promotes": eng._consecutive_pseudo_promotes,
+        "learned_brands_count": len(learned_brands),
+        "learned_brands_sample": sorted(learned_brands)[:20],
+        "learned_prototypes_count": int(len(l_txt)) if l_txt is not None else 0,
+        "api_key_protected": bool(os.environ.get("NAMPM_API_KEY", "").strip()),
         "cloud_sync": eng.cloud_sync.get_status(),
         "stats": st,
         "versions": eng.lake.list_versions(limit=15),
@@ -2380,23 +2654,11 @@ def api_learning_auto_cycle():
             min_new_pairs=4,
         )
         if upd.get("updated"):
-            eng.nampm_model.load_state_dict(shadow_model.state_dict())
-            eng.nampm_model.eval()
-            eng.model_version = upd["version_id"]
-            eng.temperature = float(eng.nampm_model.temperature.item())
-            torch.save(
-                {
-                    "arch": "NAMPMv2",
-                    "version_id": eng.model_version,
-                    "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
-                    "threshold": float(eng.nampm_th),
-                    "temperature": eng.temperature,
-                    "scalers": eng.scalers,
-                },
-                V2_LIVE_CKPT,
-            )
+            eng._promote_shadow_model(shadow_model, upd["version_id"])
+            eng._consecutive_pseudo_promotes = 0
         st = eng.lake.get_stats()
         eng._last_auto_train_pairs = int(st.get("total_new_pairs", 0))
+        eng._last_human_pairs_trained = int(st.get("human_feedback_pairs", 0))
     eng.cloud_sync.schedule_sync(reason="auto_cycle", immediate=bool(upd.get("updated")))
     return {
         "harvest": harvest,
@@ -2449,7 +2711,7 @@ async def api_learning_import_bundle(
 ):
     """Import & merge another teammate's self-learning bundle (.zip / .db / .csv) with zero data loss and optional auto-retrain."""
     eng = get_engine()
-    raw = await file.read()
+    raw = await _read_upload_limited(file, MAX_BUNDLE_UPLOAD_BYTES, "Gói dữ liệu đồng bộ")
     fname = (file.filename or "").lower()
     if not raw:
         raise HTTPException(status_code=400, detail="File tải lên đang rỗng.")
@@ -2459,12 +2721,15 @@ async def api_learning_import_bundle(
         try:
             with zipfile.ZipFile(io.BytesIO(raw), "r") as zf:
                 names = zf.namelist()
-                db_name = next((n for n in names if n.endswith(".db")), None)
-                csv_pair_name = next((n for n in names if "cap" in n.lower() and n.endswith(".csv")), None)
+                db_name = next((n for n in names if n.endswith(".db") and ".." not in n), None)
+                csv_pair_name = next((n for n in names if "cap" in n.lower() and n.endswith(".csv") and ".." not in n), None)
                 if db_name:
-                    merge_res = eng.lake.merge_from_sqlite_bytes(zf.read(db_name))
+                    try:
+                        merge_res = eng.lake.merge_from_sqlite_bytes(_safe_zip_read(zf, db_name))
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc))
                 elif csv_pair_name:
-                    raw = zf.read(csv_pair_name)
+                    raw = _safe_zip_read(zf, csv_pair_name, MAX_TABLE_UPLOAD_BYTES)
                     fname = csv_pair_name.lower()
                 else:
                     raise HTTPException(status_code=400, detail="File .zip không chứa gói đồng bộ Live Lake (.db hoặc CSV cặp huấn luyện).")
@@ -2472,7 +2737,10 @@ async def api_learning_import_bundle(
             raise HTTPException(status_code=400, detail="File .zip bị hỏng hoặc không đúng định dạng.")
 
     if not merge_res and fname.endswith(".db"):
-        merge_res = eng.lake.merge_from_sqlite_bytes(raw)
+        try:
+            merge_res = eng.lake.merge_from_sqlite_bytes(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     if not merge_res and fname.endswith(".csv"):
         text = raw.decode("utf-8-sig", errors="replace")
@@ -2538,22 +2806,11 @@ async def api_learning_import_bundle(
                 min_new_pairs=4,
             )
             if train_res.get("updated"):
-                eng.nampm_model.load_state_dict(shadow_model.state_dict())
-                eng.nampm_model.eval()
-                eng.model_version = train_res["version_id"]
-                eng.temperature = float(eng.nampm_model.temperature.item())
-                torch.save(
-                    {
-                        "arch": "NAMPMv2",
-                        "version_id": eng.model_version,
-                        "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
-                        "threshold": float(eng.nampm_th),
-                        "temperature": eng.temperature,
-                        "scalers": eng.scalers,
-                    },
-                    V2_LIVE_CKPT,
-                )
-            eng._last_auto_train_pairs = int(eng.lake.get_stats().get("total_new_pairs", 0))
+                eng._promote_shadow_model(shadow_model, train_res["version_id"])
+                eng._consecutive_pseudo_promotes = 0
+            st_after = eng.lake.get_stats()
+            eng._last_auto_train_pairs = int(st_after.get("total_new_pairs", 0))
+            eng._last_human_pairs_trained = int(st_after.get("human_feedback_pairs", 0))
 
     eng.cloud_sync.schedule_sync(reason="import_bundle", immediate=True)
     return {
@@ -2609,6 +2866,8 @@ def api_learning_harvest(payload: HarvestRequestPayload):
         items = eng.lake.list_items(limit=300)
 
     res = eng.lake.harvest_weak_pairs(items, eng.reranker, domain=payload.domain, max_pairs=max(4, min(120, payload.max_pairs)))
+    if res.get("harvested_total", 0) > 0 or res.get("queued_uncertain", 0) > 0:
+        eng.cloud_sync.schedule_sync(reason="harvest")
     return {**res, "stats": eng.lake.get_stats()}
 
 
@@ -2620,37 +2879,31 @@ class ContinualUpdatePayload(BaseModel):
 
 @app.post("/api/learning/update")
 def api_learning_update(payload: ContinualUpdatePayload):
-    """Run Continual Incremental Learning (T_new + T0 Replay + EWC Anchor + Regression Gate) and hot-reload!"""
+    """Run Continual Incremental Learning (T_new + T0 Replay + Diagonal EWC + Holdout Gate) with shadow-model atomic swap!"""
     eng = get_engine()
     if not eng.use_v2:
         raise HTTPException(status_code=400, detail="Cần mô hình NAM-PM v2 để chạy học liên tục.")
     if not REPLAY_BUFFER_PATH.exists():
         raise HTTPException(status_code=400, detail="Chưa có bộ đệm hồi tưởng T0 (checkpoints/t0_replay_buffer.npz).")
 
-    res = eng.lake.run_incremental_update(
-        model=eng.nampm_model,
-        scalers=eng.scalers,
-        replay_buffer_path=REPLAY_BUFFER_PATH,
-        device=eng.device,
-        epochs=max(4, min(25, payload.epochs)),
-        lr=payload.lr,
-        min_new_pairs=max(2, payload.min_new_pairs),
-    )
-    if res.get("updated"):
-        eng.model_version = res["version_id"]
-        eng.temperature = float(eng.nampm_model.temperature.item())
-        torch.save(
-            {
-                "arch": "NAMPMv2",
-                "version_id": eng.model_version,
-                "state_dict": {k: v.detach().cpu() for k, v in eng.nampm_model.state_dict().items()},
-                "threshold": float(eng.nampm_th),
-                "temperature": eng.temperature,
-                "scalers": eng.scalers,
-            },
-            V2_LIVE_CKPT,
+    with eng._train_lock:
+        shadow_model = copy.deepcopy(eng.nampm_model).to(eng.device)
+        res = eng.lake.run_incremental_update(
+            model=shadow_model,
+            scalers=eng.scalers,
+            replay_buffer_path=REPLAY_BUFFER_PATH,
+            device=eng.device,
+            epochs=max(4, min(25, payload.epochs)),
+            lr=payload.lr,
+            min_new_pairs=max(2, payload.min_new_pairs),
         )
-    res["stats"] = eng.lake.get_stats()
+        if res.get("updated"):
+            eng._promote_shadow_model(shadow_model, res["version_id"])
+            eng._consecutive_pseudo_promotes = 0
+        st = eng.lake.get_stats()
+        eng._last_auto_train_pairs = int(st.get("total_new_pairs", 0))
+        eng._last_human_pairs_trained = int(st.get("human_feedback_pairs", 0))
+    res["stats"] = st
     res["model_version"] = eng.model_version
     eng.cloud_sync.schedule_sync(reason="manual_update", immediate=bool(res.get("updated")))
     return res
@@ -2665,22 +2918,30 @@ def api_learning_rollback(payload: RollbackPayload):
     eng = get_engine()
     if not eng.use_v2:
         raise HTTPException(status_code=400, detail="Cần mô hình NAM-PM v2.")
-    if payload.version_id == "base":
-        ck = torch.load(V2_BASE_CKPT, map_location=eng.device, weights_only=False)
-        eng.nampm_model.load_state_dict(ck["state_dict"])
-        eng.nampm_model.eval()
-        eng.model_version = "M8_NAM_PM_v2"
-        eng.temperature = float(eng.nampm_model.temperature.item())
-        if V2_LIVE_CKPT.exists():
-            V2_LIVE_CKPT.unlink()
-        return {"rolled_back_to": "M8_NAM_PM_v2", "temperature": round(eng.temperature, 4)}
-    try:
-        out = eng.lake.rollback_version(eng.nampm_model, payload.version_id, device=eng.device)
-        eng.model_version = payload.version_id
-        eng.temperature = float(eng.nampm_model.temperature.item())
-        return out
-    except ValueError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
+    with eng._train_lock:
+        if payload.version_id == "base":
+            ck = torch.load(V2_BASE_CKPT, map_location=eng.device, weights_only=False)
+            fresh = copy.deepcopy(eng.nampm_model).to(eng.device)
+            fresh.load_state_dict(ck["state_dict"])
+            fresh.eval()
+            eng.nampm_model = fresh
+            eng.model_version = "M8_NAM_PM_v2"
+            eng.temperature = float(fresh.temperature.item())
+            eng._consecutive_pseudo_promotes = 0
+            if V2_LIVE_CKPT.exists():
+                V2_LIVE_CKPT.unlink()
+            eng.cloud_sync.schedule_sync(reason="rollback_base", immediate=True)
+            return {"rolled_back_to": "M8_NAM_PM_v2", "temperature": round(eng.temperature, 4)}
+        try:
+            fresh = copy.deepcopy(eng.nampm_model).to(eng.device)
+            out = eng.lake.rollback_version(fresh, payload.version_id, device=eng.device)
+            eng.nampm_model = fresh
+            eng.model_version = payload.version_id
+            eng.temperature = float(fresh.temperature.item())
+            eng.cloud_sync.schedule_sync(reason=f"rollback_{payload.version_id}", immediate=True)
+            return out
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.get("/api/learning/versions")

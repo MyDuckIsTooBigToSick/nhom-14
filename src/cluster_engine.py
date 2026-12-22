@@ -27,6 +27,8 @@ from PIL import Image
 from sklearn.metrics import adjusted_rand_score
 
 from src.attribute_verifier import apply_sku_calibration, verify_sku_consistency
+from src.continual_learning import apply_precedent_memory
+from src.cross_reranker import canonicalize_vn_title
 from src.noise_engine import (
     VN_SPAM_KEYWORDS,
     compute_image_quality_cues,
@@ -35,6 +37,7 @@ from src.noise_engine import (
     corrupt_text,
     make_missing_image,
 )
+from src.packaging_ocr import should_run_ocr
 
 
 def parse_price_vnd(raw: Any) -> Optional[int]:
@@ -97,12 +100,17 @@ def _agglomerative_cluster(
     txts: Optional[List[str]] = None,
     variants_list: Optional[List[List[str]]] = None,
     enforce_sku_check: bool = False,
+    ocr_txts: Optional[List[str]] = None,
+    learned_brands: Optional[set] = None,
+    miss_img_mask: Optional[List[bool]] = None,
+    miss_txt_mask: Optional[List[bool]] = None,
 ) -> List[int]:
-    """Transitive-safe average-linkage clustering over candidate match edges.
+    """Transitive-safe average-linkage clustering with hard-negative transitive veto.
 
-    Merges two clusters only if the connecting edge >= threshold, no pair across the two
-    clusters has a hard SKU conflict, and average cross-cluster support (counting unblocked
-    distant pairs as 0.0) stays >= 0.72 * threshold.
+    Merges two clusters only if:
+      1. The connecting edge >= threshold,
+      2. No cross-cluster pair has a hard SKU conflict OR confident neural veto (p < 0.12 on shared modality),
+      3. Average cross-cluster support (counting unblocked distant pairs as 0.0) stays >= 0.72 * threshold.
     """
     edge_map: Dict[Tuple[int, int], Tuple[float, bool]] = {}
     for u, v, sc, conf in scored_edges:
@@ -132,6 +140,13 @@ def _agglomerative_cluster(
                     if e_conf:
                         conflict_found = True
                         break
+                    # Shared-modality confident negative veto: prevents transitive chaining across two distinct products!
+                    if enforce_sku_check and e_sc < 0.12:
+                        shared_vis = (not miss_img_mask[a] and not miss_img_mask[b]) if miss_img_mask else True
+                        shared_txt = (not miss_txt_mask[a] and not miss_txt_mask[b]) if miss_txt_mask else True
+                        if shared_vis or shared_txt:
+                            conflict_found = True
+                            break
                     cross_scores.append(e_sc)
                 else:
                     # Distant pair excluded by Stage 1 Blocking -> low support
@@ -139,7 +154,12 @@ def _agglomerative_cluster(
                 if enforce_sku_check and txts is not None:
                     va = variants_list[a] if variants_list else None
                     vb = variants_list[b] if variants_list else None
-                    if verify_sku_consistency(txts[a], txts[b], variants_a=va, variants_b=vb)["has_conflict"]:
+                    oa = ocr_txts[a] if ocr_txts else ""
+                    ob = ocr_txts[b] if ocr_txts else ""
+                    if verify_sku_consistency(
+                        txts[a], txts[b], variants_a=va, variants_b=vb,
+                        ocr_a=oa, ocr_b=ob, learned_brands=learned_brands,
+                    )["has_conflict"]:
                         conflict_found = True
                         break
             if conflict_found:
@@ -192,16 +212,16 @@ def run_multimodal_clustering(
     # Keep missing titles genuinely flagged as missing in q_txt so QCA-Gate shifts weight to visuals!
     imgs = [r["pil_img"] for r in records]
     txts = [r["title"] for r in records]
+    q_img = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
     ocr_txts = [""] * n
-    if getattr(engine, "ocr", None) is not None:
+    if getattr(engine, "ocr", None) is not None and engine.ocr.available:
         for i in range(n):
-            # Extract OCR strictly as auxiliary Stage-3 verification for vague short non-empty titles (<24 chars)
             t_cur = (txts[i] or "").strip()
-            if 0 < len(t_cur) < 24 and compute_image_quality_cues(imgs[i])[0] < 0.5:
+            # Keep empty-title items purely visual-gated in clustering so noisy background OCR doesn't distort Stage-3 verification
+            if len(t_cur) > 0 and should_run_ocr(t_cur, img_missing=bool(q_img[i, 0] > 0.5)):
                 ocr_txts[i] = engine.ocr.extract_text(imgs[i], filter_promo=True)["clean_text"]
 
     e_img = engine.extractor.encode_images(imgs, batch_size=32).astype(np.float32)
-    q_img = np.stack([compute_image_quality_cues(im) for im in imgs]).astype(np.float32)
     # Zero out missing-image embeddings so missing placeholders never produce fake visual similarity
     for i in range(n):
         if q_img[i, 0] > 0.5:
@@ -227,27 +247,64 @@ def run_multimodal_clustering(
     q_txt = np.stack([compute_text_quality_cues(t) for t in txts]).astype(np.float32)
     t_enc = (time.perf_counter() - t0) * 1000.0
 
-    # 2. Stage 1 Blocking: Top-K candidate neighbors per item (O(N*k))
+    # 2. Stage 1 Blocking: 3-Channel Hybrid Top-K Neighbors (Visual + Dynamically-Centered Text + Fast Canonical Lexical Recall)
     t1 = time.perf_counter()
     sim_i = e_img @ e_img.T
     sim_t = e_txt @ e_txt.T
+    if n > 2:
+        valid_t_mask = np.linalg.norm(e_txt, axis=-1) > 1e-5
+        if valid_t_mask.sum() > 2:
+            mu_b = e_txt[valid_t_mask].mean(axis=0)
+            e_txt_c = e_txt - mu_b
+            norms_c = np.linalg.norm(e_txt_c, axis=-1, keepdims=True)
+            e_txt_c = np.where(norms_c > 1e-8, e_txt_c / np.maximum(norms_c, 1e-8), 0.0)
+            e_txt_c[~valid_t_mask] = 0.0
+            sim_t_retr = e_txt_c @ e_txt_c.T
+        else:
+            sim_t_retr = sim_t.copy()
+    else:
+        sim_t_retr = sim_t.copy()
+
+    # Fast canonical lexical recall matrix (<2ms for <=150 items): rescues SKU codes & spam-heavy VN titles!
+    sim_lex = np.zeros((n, n), dtype=np.float32)
+    tok_sets = [
+        {t for t in canonicalize_vn_title(f"{txts[i]} {ocr_txts[i]}").split() if len(t) >= 2}
+        for i in range(n)
+    ]
+    for i in range(n):
+        ti = tok_sets[i]
+        if not ti:
+            continue
+        for j in range(i + 1, n):
+            tj = tok_sets[j]
+            if not tj:
+                continue
+            inter = ti & tj
+            if inter:
+                sc_l = sum(2.5 if (any(ch.isdigit() for ch in w) and any(ch.isalpha() for ch in w)) else 1.0 for w in inter)
+                val = sc_l / max(min(len(ti), len(tj)), 1)
+                sim_lex[i, j] = sim_lex[j, i] = val
+
     np.fill_diagonal(sim_i, -2.0)
     np.fill_diagonal(sim_t, -2.0)
+    np.fill_diagonal(sim_t_retr, -2.0)
+    np.fill_diagonal(sim_lex, -2.0)
 
-    k_block = min(12, max(1, n - 1))
+    k_block = min(14, max(1, n - 1))
     cand_pairs_set = set()
     for i in range(n):
         if q_img[i, 0] > 0.5:
-            scores_i = sim_t[i]
+            scores_i = 0.65 * sim_t_retr[i] + 0.35 * sim_lex[i]
         elif q_txt[i, 0] > 0.5:
             scores_i = sim_i[i]
         else:
-            scores_i = 0.45 * sim_i[i] + 0.55 * sim_t[i]
+            scores_i = 0.38 * sim_i[i] + 0.37 * sim_t_retr[i] + 0.25 * sim_lex[i]
         top_nbrs = np.argsort(-scores_i)[:k_block]
-        # Also include top-3 pure visual & top-3 pure text neighbors so single-modality matches are never missed!
-        top_vis = np.argsort(-sim_i[i])[:3]
-        top_txt = np.argsort(-sim_t[i])[:3]
-        for j in set(top_nbrs.tolist()) | set(top_vis.tolist()) | set(top_txt.tolist()):
+        # Also include top-3 pure visual, pure centered-text, and non-zero lexical neighbors so single-channel matches are never missed!
+        top_vis = [int(j) for j in np.argsort(-sim_i[i])[:3] if q_img[i, 0] < 0.5 and sim_i[i, j] > 0.25]
+        top_txt = [int(j) for j in np.argsort(-sim_t_retr[i])[:3] if q_txt[i, 0] < 0.5 and sim_t_retr[i, j] > 0.10]
+        top_lex = [int(j) for j in np.argsort(-sim_lex[i])[:3] if q_txt[i, 0] < 0.5 and sim_lex[i, j] > 0.10]
+        for j in set(top_nbrs.tolist()) | set(top_vis) | set(top_txt) | set(top_lex):
             if i == j:
                 continue
             a, b = (i, j) if i < j else (j, i)
@@ -323,7 +380,10 @@ def run_multimodal_clustering(
         g_cross_arr = np.concatenate(g_cross_list)
         p_naive_arr = np.concatenate(p_naive_list)
 
-        # Stage 3 SKU Consistency & Parent-Variant Audit on high-candidate edges
+        # Stage 3 SKU Consistency, Episodic Memory & Extreme Price-Ratio Sanity Audit on candidate edges
+        lake = getattr(engine, "lake", None)
+        learned_brands = lake.discover_emerging_brands() if lake is not None else set()
+
         for idx, (u, v) in enumerate(cand_pairs):
             pn = float(p_nam_arr[idx])
             pv = float(p_naive_arr[idx])
@@ -357,6 +417,7 @@ def run_multimodal_clustering(
                     variants_b=records[v].get("variants") or None,
                     ocr_a=ocr_txts[u],
                     ocr_b=ocr_txts[v],
+                    learned_brands=learned_brands,
                 )
                 has_conf = bool(aud["has_conflict"])
                 if aud.get("matched_variant") and not has_conf and (ci >= 0.50 or q_img[u, 0] > 0.5 or q_img[v, 0] > 0.5) and ct >= 0.40:
@@ -364,6 +425,32 @@ def run_multimodal_clustering(
                 else:
                     p_eff = pn
                 p_cal = apply_sku_calibration(p_eff, aud)
+
+                # Instant 1-Shot Episodic Memory Precedent Recall (if human previously taught this pair)
+                if lake is not None:
+                    prec = lake.recall_precedent(e_txt[u], e_txt[v], txts[u], txts[v])
+                    if prec.get("matched"):
+                        p_cal = apply_precedent_memory(p_cal, prec, has_sku_conflict=has_conf)
+                        if int(prec["label"]) == 0:
+                            has_conf = True
+
+                # Extreme Price-Outlier Sanity Guard (e.g. 45k case/fake/sample vs 5.5M retail authentic item!)
+                pu = records[u].get("price_num")
+                pv_price = records[v].get("price_num")
+                if (not has_conf) and pu and pv_price and pu >= 1000 and pv_price >= 1000:
+                    p_ratio = max(pu, pv_price) / float(max(min(pu, pv_price), 1))
+                    if p_ratio >= 5.5 and p_cal < 0.80:
+                        p_cal = round(p_cal * 0.42, 4)
+                        has_conf = True
+                        aud["has_conflict"] = True
+                        aud["conflicts"].append(
+                            {
+                                "code": "extreme_price_outlier",
+                                "severity": "medium",
+                                "title": "Chênh lệch giá bất thường (>5.5x)",
+                                "detail": f"Giá chênh {p_ratio:.1f}x ({format_price_vnd(min(pu, pv_price))} vs {format_price_vnd(max(pu, pv_price))}) — nghi vấn phụ kiện / bản mini / hàng khác quy cách",
+                            }
+                        )
 
                 if has_conf and (pn >= 0.30 or ci >= 0.65 or ct >= 0.65):
                     blocked_conflicts.append(
@@ -393,9 +480,15 @@ def run_multimodal_clustering(
             }
     t_stage2 = (time.perf_counter() - t2) * 1000.0
 
-    # 4. Run transitive-safe clustering for NAM-PM (with full cross-cluster SKU enforcement) and Naive Fusion
+    # 4. Run transitive-safe clustering for NAM-PM (with full cross-cluster OCR + Learned-Brand SKU enforcement) and Naive Fusion
     vars_list = [r.get("variants") or [] for r in records]
-    labels_nam = _agglomerative_cluster(n, nam_edges, th_nam, txts=txts, variants_list=vars_list, enforce_sku_check=True)
+    learned_brands_cl = getattr(engine, "lake", None).discover_emerging_brands() if getattr(engine, "lake", None) is not None else set()
+    labels_nam = _agglomerative_cluster(
+        n, nam_edges, th_nam, txts=txts, variants_list=vars_list,
+        enforce_sku_check=True, ocr_txts=ocr_txts, learned_brands=learned_brands_cl,
+        miss_img_mask=[bool(q_img[i, 0] > 0.5) for i in range(n)],
+        miss_txt_mask=[bool(q_txt[i, 0] > 0.5) for i in range(n)],
+    )
     labels_naive = _agglomerative_cluster(n, naive_edges, th_naive)
 
     # Group items by cluster
@@ -775,25 +868,27 @@ def parse_uploaded_table(
 
     df = df.head(max_rows).fillna("")
 
-    from src.web_app import VN_IMG_DIR, CLIPPED_DIR, _decode_data_url_or_fetch, _img_to_data_url
+    from src.web_app import VN_IMG_DIR, CLIPPED_DIR, _decode_data_url_or_fetch, _img_to_data_url, _sanitize_http_url
+
+    vn_root = VN_IMG_DIR.resolve()
+    clip_root = CLIPPED_DIR.resolve()
 
     def _load_row_img(img_val: str) -> Tuple[Image.Image, str, str]:
         s = str(img_val or "").strip()
         if not s:
             im = make_missing_image((224, 224))
             return im, _img_to_data_url(im, max_side=160), "Chỉ có văn bản (không ảnh)"
+        # Confine local catalog/clipped image references strictly inside allowed directories (blocks path traversal!)
         if s.startswith("/catalog-img/"):
-            p = VN_IMG_DIR / s.replace("/catalog-img/", "")
-            if p.exists():
-                return Image.open(p).convert("RGB"), s, "Sạch"
+            rel = s[len("/catalog-img/") :].lstrip("/\\")
+            p = (vn_root / rel).resolve()
+            if p.is_relative_to(vn_root) and p.exists() and p.is_file():
+                return Image.open(p).convert("RGB"), f"/catalog-img/{p.name}", "Sạch"
         if s.startswith("/clipped-img/"):
-            p = CLIPPED_DIR / s.replace("/clipped-img/", "")
-            if p.exists():
-                return Image.open(p).convert("RGB"), s, "Sạch"
-        p_local = Path(s)
-        if p_local.exists() and p_local.is_file():
-            im = Image.open(p_local).convert("RGB")
-            return im, _img_to_data_url(im, max_side=180), "Sạch"
+            rel = s[len("/clipped-img/") :].lstrip("/\\")
+            p = (clip_root / rel).resolve()
+            if p.is_relative_to(clip_root) and p.exists() and p.is_file():
+                return Image.open(p).convert("RGB"), f"/clipped-img/{p.name}", "Sạch"
         if s.startswith(("http://", "https://", "data:image")):
             im = _decode_data_url_or_fetch(s if s.startswith("data:") else None, s if s.startswith("http") else None)
             if im is not None:

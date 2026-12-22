@@ -67,6 +67,45 @@ def _clean_ocr_segment(text: str) -> str:
     return s_clean
 
 
+_OCR_FILLER_WORDS = {
+    "chinh", "hang", "freeship", "xtra", "max", "gia", "re", "soc", "sap", "san",
+    "flash", "sale", "hot", "deal", "voucher", "mall", "uy", "tin", "auth", "fullbox",
+    "nguyen", "seal", "bao", "hanh", "thang", "nam", "tang", "kem", "qua", "giao",
+    "nhanh", "hoa", "toc", "toan", "quoc", "hoan", "xu", "ban", "chay", "moi", "nhat",
+    "loai", "cam", "ket", "tra", "gop", "date", "kho", "xa", "sieu", "vo", "dich",
+    "tot", "cao", "cap", "chat", "luong", "cho", "moi", "da", "nguoi", "dung", "tai",
+    "nha", "tien", "loi", "nhap", "khau", "noi", "dia", "san", "pham", "hang", "dep",
+    "xinh", "chuan", "xin", "gia", "sieu", "hoi", "mua", "ngay", "hom", "nay",
+}
+
+
+def should_run_ocr(title: str, img_missing: bool = False) -> bool:
+    """Information-density OCR trigger: runs OCR on missing/short titles OR long spam-heavy vague titles."""
+    if img_missing:
+        return False
+    raw = (title or "").strip()
+    if len(raw) < 24:
+        return True
+    ascii_s = strip_vn_diacritics(raw).lower()
+    no_brackets = re.sub(r"\[[^\]]*\]", " ", ascii_s)
+    no_promo = _PROMO_RE.sub(" ", no_brackets)
+    toks = re.findall(r"[a-z0-9]+", no_promo)
+    if not toks:
+        return True
+    # Any concrete model code or numeric spec (e.g. 473ml, 16gb, rtx4060, shd6011) means title is already informative
+    has_spec_or_code = bool(
+        re.search(r"\b(?:[a-z]{1,5}\d{2,5}[a-z0-9]*|\d+(?:[.,]\d+)?\s*(?:ml|l|lit|g|gr|kg|gb|tb|mm|cm|w|kw|inch))\b", no_promo)
+    )
+    info_toks = [t for t in toks if len(t) >= 2 and t not in _OCR_FILLER_WORDS]
+    if len(info_toks) <= 2:
+        return True
+    all_raw_toks = re.findall(r"[a-z0-9]+", ascii_s)
+    info_ratio = len(info_toks) / max(len(all_raw_toks), 1)
+    if (not has_spec_or_code) and len(info_toks) <= 4 and info_ratio <= 0.45:
+        return True
+    return False
+
+
 def _image_digest(img: Image.Image) -> str:
     thumb = img.convert("RGB").copy()
     thumb.thumbnail((160, 160), Image.Resampling.BILINEAR)

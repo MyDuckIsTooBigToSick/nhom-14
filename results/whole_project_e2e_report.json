@@ -1,19 +1,19 @@
 {
   "status": "PASSED",
   "continual_update": {
-    "version_id": "v_20261218_000837_0dea",
+    "version_id": "v_20261222_172449_4359",
     "n_human_pairs": 6,
-    "n_pseudo_pairs": 32,
-    "n_replay_pairs": 152,
-    "t0_auc_before": 0.9963,
-    "t0_auc_after": 0.9933,
-    "tnew_f1_before": 0.8,
-    "tnew_f1_after": 0.9231,
-    "elapsed_sec": 1.57
+    "n_pseudo_pairs": 19,
+    "n_replay_pairs": 128,
+    "t0_auc_before": 0.9927,
+    "t0_auc_after": 0.9799,
+    "tnew_f1_before": 0.6667,
+    "tnew_f1_after": 0.6667,
+    "elapsed_sec": 1.14
   },
   "live_adaptation_tricky_ood_pos_prob": {
     "before_mean": 0.6409,
-    "after_mean": 0.9247
+    "after_mean": 0.9047
   },
-  "peak_vram_gb": 1.673
+  "peak_vram_gb": 1.699
 }

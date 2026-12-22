@@ -161,6 +161,19 @@ def _extract_alnum_identifiers(canon: str) -> Set[str]:
     for m in re.finditer(r"\b(\d{1,4})\s+(lon|vien|mieng|cai|pack|pcs|ct)\b", canon):
         if int(m.group(1)) > 1:
             ids.add(f"{m.group(1)}{m.group(2)}")
+    # Explicit multi-pack / combo counts ("combo 2", "set 3", "2 chai", "2x473ml") -> "packqty2"
+    canon_no_gift = re.sub(r"\b(?:tang kem|tang|kem theo|qua tang)\b.*$", " ", canon)
+    canon_no_gift = re.sub(r"\bmua\s+\d+\s+tang\s+\d+\b", " ", canon_no_gift)
+    for pat_q in (
+        r"\b(?:combo|set|loc|thung|(?<!chay )(?<!dong )bo)\s+(\d{1,2})\b(?!\s*(?:ml|l|g|kg|gb|tb|mm|cm|w|inch))",
+        r"\bcap\s+(\d{1,2})\s+(?:chai|tuyp|lo|hop|tui|goi|lon|hu|binh|cay|thoi)\b",
+        r"\b(\d{1,2})\s+(?:chai|tuyp|hop|hu|binh)\b(?!\s*(?:ml|l|g|kg|vien|mieng))",
+        r"\b(\d{1,2})\s*x\s*\d+(?:[.,]\d+)?(?:ml|l|g|kg)\b",
+    ):
+        for m in re.finditer(pat_q, canon_no_gift):
+            q = int(m.group(1))
+            if 2 <= q <= 50:
+                ids.add(f"packqty{q}")
     for tok in re.findall(r"\b(?:[a-z]+\d+[a-z0-9]*|\d+(?:\.\d+)?[a-z]+)\b", canon):
         if tok in _SPEC_IGNORE_IDS or len(tok) < 2:
             continue

@@ -72,6 +72,11 @@
       .replaceAll("'", '&#39;');
   }
 
+  function safeHttpUrl(raw, fallback = '#') {
+    const s = String(raw || '').trim();
+    return /^https?:\/\//i.test(s) ? s : fallback;
+  }
+
   function cleanText(s) {
     return (s || '').replace(/\s+/g, ' ').trim();
   }
@@ -635,7 +640,7 @@
       : '';
 
     return `
-      <a class="shop-card${isBest ? ' is-best' : ''}" href="${esc(item.page_url || '#')}" target="_blank" rel="noopener noreferrer">
+      <a class="shop-card${isBest ? ' is-best' : ''}" href="${esc(safeHttpUrl(item.page_url))}" target="_blank" rel="noopener noreferrer">
         <span class="rank mono">#${idx + 1}</span>
         <img class="thumb" src="${esc(imgSrc)}" alt="" loading="lazy">
         <div class="info">
@@ -792,7 +797,7 @@
                 : (g.min_price ? `<span class="tag">${esc(g.min_price)}</span>` : '');
               const membersHtml = (g.items || [])
                 .map((m) => `
-                  <a class="group-member" href="${esc(m.page_url || '#')}" target="_blank" rel="noopener noreferrer">
+                  <a class="group-member" href="${esc(safeHttpUrl(m.page_url))}" target="_blank" rel="noopener noreferrer">
                     <img class="group-thumb" src="${esc(m.image_url)}" alt="" loading="lazy">
                     <div style="min-width:0;">
                       <div class="title">${esc(m.title)}</div>

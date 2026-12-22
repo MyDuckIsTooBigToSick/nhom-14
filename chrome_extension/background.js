@@ -162,6 +162,10 @@ async function proxyApiRequest(message) {
     method: message.method || 'GET',
     headers: {},
   };
+  const { apiKey = '' } = await chrome.storage.local.get({ apiKey: '' });
+  if (apiKey && String(apiKey).trim()) {
+    init.headers['X-API-Key'] = String(apiKey).trim();
+  }
   if (message.body !== undefined && init.method !== 'GET') {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(message.body);

@@ -10,12 +10,12 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 echo ============================================================
-echo   NAM-PM Workbench (Nhom 14 - ICTU)
+echo   NAM-PM v2 Workbench (Nhom 14 - ICTU)
 echo   May chu dang khoi dong tai http://127.0.0.1:8000
-echo   (Lan dau tren may moi se tu dong tai CLIP & mCLIP tu Hugging Face)
-echo   (Nhan Ctrl+C trong cua so nay de dung may chu)
+echo   (Dang nap CLIP + mCLIP + Cross-Encoder + OCR len GPU, khoang 12-20 giay...)
+echo   (Trinh duyet se tu dong mo ngay khi may chu san sang. Nhan Ctrl+C de dung.)
 echo ============================================================
 
-start "" powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 6; Start-Process 'http://127.0.0.1:8000'"
+start "" powershell -NoProfile -WindowStyle Hidden -Command "for ($i=0; $i -lt 120; $i++) { try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:8000/api/health' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { Start-Process 'http://127.0.0.1:8000'; break } } catch {}; Start-Sleep -Seconds 1 }"
 ".venv\Scripts\python.exe" -m src.web_app
 pause

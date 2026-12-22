@@ -78,6 +78,22 @@
       .replaceAll("'", '&#39;');
   }
 
+  function safeHttpUrl(raw) {
+    const s = String(raw || '').trim();
+    return /^https?:\/\//i.test(s) ? s : '';
+  }
+
+  function apiHeaders(extra = {}) {
+    const h = { ...extra };
+    try {
+      const k = (localStorage.getItem('nampm_api_key') || '').trim();
+      if (k) h['X-API-Key'] = k;
+    } catch {
+      // ignore storage errors
+    }
+    return h;
+  }
+
   function pct(v) {
     return `${(Number(v || 0) * 100).toFixed(1)}%`;
   }
@@ -475,9 +491,10 @@
               <span>·</span>
               <span>${esc(item.source)}</span>
               ${item.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(item.price)}</span>` : ''}
-              ${item.page_url ? `<span>·</span><a href="${esc(item.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+              ${safeHttpUrl(item.page_url) ? `<span>·</span><a href="${esc(safeHttpUrl(item.page_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
               ${isGroundTruth ? '<span class="tag tag-accent">Khớp mẫu gốc</span>' : ''}
-              ${item.is_ood ? `<span class="tag tag-warn">Ngoài T0 (OOD ${pct(item.ood_score)})</span>` : ''}
+              ${item.domain_mastered ? '<span class="tag tag-ok">Đã thuần thục miền mới</span>' : (item.is_ood ? `<span class="tag tag-warn">Ngoài T0 (OOD ${pct(item.ood_score)})</span>` : '')}
+              ${item.precedent_recall?.matched ? `<span class="tag tag-ok" title="${esc(item.precedent_recall.reason)}">Trí nhớ 1-shot</span>` : ''}
               ${item.ce_prob != null ? `<span class="tag mono">CE ${pct(item.ce_prob)}</span>` : ''}
               ${item.sku_audit?.matched_variant ? `<span class="tag tag-ok">Khớp Loại: ${esc(item.sku_audit.matched_variant.variant)}</span>` : ''}
               ${item.sku_audit?.has_conflict ? `<span class="tag tag-err" title="${esc(item.sku_audit.conflicts.map(c => c.detail).join(' · '))}">Xung đột SKU</span>` : ''}
@@ -723,8 +740,11 @@
 
     const ceTxt = cross_encoder ? ` · Cross-Encoder: ${pct(cross_encoder.ce_prob)}` : '';
     const uncTxt = nampm.uncertainty != null ? ` · Bất định: ${pct(nampm.uncertainty)}` : '';
-    const oodTxt = nampm.is_ood ? ` · Ngoài T0 (OOD ${pct(nampm.ood_score)})` : '';
-    $('cmp-latency-label').textContent = `Suy luận v2: ${latency_ms.infer} ms${ceTxt}${uncTxt}${oodTxt}`;
+    const oodTxt = nampm.domain_mastered
+      ? ` · Đã thuần thục miền mới (OOD ${pct(nampm.ood_score)})`
+      : (nampm.is_ood ? ` · Ngoài T0 (OOD ${pct(nampm.ood_score)})` : '');
+    const precTxt = data.precedent_recall?.matched ? ' · Trí nhớ 1-shot' : '';
+    $('cmp-latency-label').textContent = `Suy luận v2.5: ${latency_ms.infer} ms${ceTxt}${uncTxt}${oodTxt}${precTxt}`;
 
     $('cmp-nam-prob').textContent = pct(nampm.prob);
     $('cmp-nam-th').textContent = String(nampm.threshold);
@@ -774,6 +794,14 @@
           <span class="mono">Phía ${esc(aud.matched_variant.side)} · ${esc(aud.matched_variant.variant)}</span>
         </div>
         <div class="audit-item">${esc(aud.matched_variant.reason)}</div>`;
+    } else if (data.precedent_recall && data.precedent_recall.matched) {
+      auditBox.className = 'audit-box is-variant-match';
+      auditBox.innerHTML = `
+        <div class="audit-head">
+          <span>Trí nhớ tức thì 1-Shot (Episodic Memory)</span>
+          <span class="mono">Độ khớp ${pct(data.precedent_recall.similarity)}</span>
+        </div>
+        <div class="audit-item">${esc(data.precedent_recall.reason)}</div>`;
     } else {
       auditBox.className = 'audit-box hidden';
       auditBox.innerHTML = '';
@@ -896,7 +924,7 @@
             <span class="tag">${esc(c.source)}</span>
             ${c.price ? `<span class="mono" style="color:var(--text-primary)">${esc(c.price)}</span>` : ''}
             <span class="mono">${esc(c.timestamp)}</span>
-            ${c.page_url ? `<a href="${esc(c.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở trang gốc</a>` : ''}
+            ${safeHttpUrl(c.page_url) ? `<a href="${esc(safeHttpUrl(c.page_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở trang gốc</a>` : ''}
           </div>
         </div>
         <div class="clip-actions">
@@ -911,7 +939,7 @@
   }
 
   async function deleteClip(clipId) {
-    const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}`, { method: 'DELETE' });
+    const res = await fetch(`/api/clips/${encodeURIComponent(clipId)}`, { method: 'DELETE', headers: apiHeaders() });
     if (res.ok) {
       showToast('Đã xóa sản phẩm khỏi hộp thư tiện ích');
       await fetchClips();
@@ -1404,7 +1432,7 @@
                   <div class="row-meta">
                     <span>${esc(m.source)}</span>
                     ${m.noise_tag && m.noise_tag !== 'Sạch' ? `<span>·</span><span class="tag tag-warn">${esc(m.noise_tag)}</span>` : ''}
-                    ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-primary)">Mở shop</a>` : ''}
+                    ${safeHttpUrl(m.page_url) ? `<span>·</span><a href="${esc(safeHttpUrl(m.page_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-primary)">Mở shop</a>` : ''}
                   </div>
                 </div>
                 <div class="member-price-col">
@@ -1489,7 +1517,7 @@
               <div class="row-meta">
                 <span>${esc(m.source)}</span>
                 ${m.price ? `<span>·</span><span class="mono" style="color:var(--text-primary)">${esc(m.price)}</span>` : ''}
-                ${m.page_url ? `<span>·</span><a href="${esc(m.page_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
+                ${safeHttpUrl(m.page_url) ? `<span>·</span><a href="${esc(safeHttpUrl(m.page_url))}" target="_blank" rel="noopener noreferrer" style="text-decoration:underline; color:var(--text-secondary)">Mở shop</a>` : ''}
               </div>
             </div>
           </div>`
@@ -1504,7 +1532,7 @@
     try {
       const res = await fetch('/api/feedback', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       });
       const data = await parseJsonSafe(res);
@@ -1547,15 +1575,18 @@
       const deltaEl = $('lrn-delta-target');
       if (deltaEl) deltaEl.textContent = String(st.auto_train_delta_pairs || 8);
       const autoSt = $('lrn-auto-status');
+      const intelSuffix = (st.learned_brands_count || st.learned_prototypes_count)
+        ? ` · ${st.learned_brands_count || 0} hãng tự học · ${st.learned_prototypes_count || 0} prototype`
+        : '';
       if (autoSt) {
         if (st.auto_train_in_progress) {
           autoSt.textContent = 'Đang tự huấn luyện ngầm trên GPU...';
           autoSt.className = 'tag tag-warn mono';
         } else if (st.auto_train_enabled) {
-          autoSt.textContent = `Tự học: Bật · Tích ${st.pairs_since_last_auto_train || 0}/${st.auto_train_delta_pairs || 8} cặp tới vòng kế`;
+          autoSt.textContent = `Tự học: Bật · Tích ${st.pairs_since_last_auto_train || 0}/${st.auto_train_delta_pairs || 8} cặp${intelSuffix}`;
           autoSt.className = 'tag tag-ok mono';
         } else {
-          autoSt.textContent = 'Tự học ngầm: Đang tắt';
+          autoSt.textContent = `Tự học ngầm: Đang tắt${intelSuffix}`;
           autoSt.className = 'tag mono';
         }
       }
@@ -1659,6 +1690,7 @@
                 <span class="tag mono">Dự đoán ${pct(q.pred_prob)}</span>
                 <span class="tag tag-warn mono">Bất định ${pct(q.uncertainty)}</span>
                 <span class="tag mono">OOD ${pct(q.ood_score)}</span>
+                ${q.why_uncertain ? `<span class="tag">${esc(q.why_uncertain)}</span>` : ''}
               </div>
             </div>
             <div class="clip-actions">
@@ -1685,7 +1717,7 @@
       const fd = new FormData();
       fd.append('file', file, file.name);
       fd.append('auto_train', 'true');
-      const res = await fetch('/api/learning/import-bundle', { method: 'POST', body: fd });
+      const res = await fetch('/api/learning/import-bundle', { method: 'POST', headers: apiHeaders(), body: fd });
       const data = await parseJsonSafe(res);
       const m = data.merge || {};
       const tr = data.train;
@@ -1717,7 +1749,7 @@
     btn.disabled = true;
     btn.textContent = 'Đang tự thu thập & huấn luyện...';
     try {
-      const res = await fetch('/api/learning/auto-cycle', { method: 'POST' });
+      const res = await fetch('/api/learning/auto-cycle', { method: 'POST', headers: apiHeaders() });
       const data = await parseJsonSafe(res);
       const box = $('lrn-update-report');
       box.className = `audit-box mt-4${data.updated ? ' is-variant-match' : ''}`;
@@ -1752,7 +1784,7 @@
     try {
       const res = await fetch('/api/learning/harvest', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ domain: 'live_lake', max_pairs: 60 }),
       });
       const data = await parseJsonSafe(res);
@@ -1774,7 +1806,7 @@
     try {
       const res = await fetch('/api/learning/update', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ epochs: 12, lr: 0.0005, min_new_pairs: 4 }),
       });
       const data = await parseJsonSafe(res);
@@ -1909,7 +1941,7 @@
       try {
         const res = await fetch('/api/learning/auto-config', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ enabled: e.target.checked, delta_pairs: 8 }),
         });
         await parseJsonSafe(res);
@@ -1923,7 +1955,7 @@
       try {
         const res = await fetch('/api/learning/rollback', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ version_id: 'base' }),
         });
         await parseJsonSafe(res);
@@ -1942,7 +1974,7 @@
       if (act === 'pos' || act === 'neg') {
         await submitFeedbackAction({ queue_id: qid, label: act === 'pos' ? 1 : 0 });
       } else if (act === 'dismiss') {
-        await fetch(`/api/learning/queue/${encodeURIComponent(qid)}/dismiss`, { method: 'POST' });
+        await fetch(`/api/learning/queue/${encodeURIComponent(qid)}/dismiss`, { method: 'POST', headers: apiHeaders() });
         await fetchLearningDashboard();
         await fetchHealth();
       }

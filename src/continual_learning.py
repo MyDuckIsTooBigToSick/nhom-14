@@ -36,9 +36,14 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import f1_score, roc_auc_score
 
-from src.attribute_verifier import apply_sku_calibration, verify_sku_consistency
+from src.attribute_verifier import (
+    _extract_zeroshot_brand_candidates,
+    apply_sku_calibration,
+    extract_text_attributes,
+    verify_sku_consistency,
+)
 from src.config import CHECKPOINT_DIR, DATA_DIR, EMBED_DIM
-from src.cross_reranker import compute_lexical_alignment_features
+from src.cross_reranker import canonicalize_vn_title, compute_lexical_alignment_features
 from src.models import NAMPMv2, fit_temperature_scaling
 from src.noise_engine import apply_domain_cue_scaler
 
@@ -129,8 +134,111 @@ def compute_ood_score(
     return round(ood, 4)
 
 
+def compute_effective_ood(
+    e_img: Optional[np.ndarray],
+    e_txt: Optional[np.ndarray],
+    t0_proto_img: Optional[np.ndarray],
+    t0_proto_txt: Optional[np.ndarray],
+    learned_proto_img: Optional[np.ndarray] = None,
+    learned_proto_txt: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Compute both original T0 OOD distance and effective OOD distance incorporating newly learned domains."""
+    t0_ood = compute_ood_score(e_img, e_txt, t0_proto_img, t0_proto_txt)
+    has_learned = (
+        (learned_proto_img is not None and len(learned_proto_img) > 0)
+        or (learned_proto_txt is not None and len(learned_proto_txt) > 0)
+    )
+    if not has_learned:
+        return {
+            "t0_ood": t0_ood,
+            "learned_ood": t0_ood,
+            "effective_ood": t0_ood,
+            "domain_mastered": False,
+        }
+    learned_ood = compute_ood_score(e_img, e_txt, learned_proto_img, learned_proto_txt)
+    eff_ood = round(min(t0_ood, learned_ood), 4)
+    domain_mastered = bool(t0_ood >= 0.48 and learned_ood < 0.40)
+    return {
+        "t0_ood": t0_ood,
+        "learned_ood": learned_ood,
+        "effective_ood": eff_ood,
+        "domain_mastered": domain_mastered,
+    }
+
+
+def apply_precedent_memory(
+    base_prob: float,
+    precedent: Optional[Dict[str, Any]],
+    has_sku_conflict: bool = False,
+) -> float:
+    """Apply confidence-calibrated 1-shot Bayesian adjustment from a human-verified episodic precedent."""
+    if not precedent or not precedent.get("matched"):
+        return float(base_prob)
+    sim = float(np.clip(precedent.get("similarity", 0.0), 0.0, 1.0))
+    lbl = int(precedent.get("label", 0))
+    if lbl == 1:
+        if has_sku_conflict:
+            return float(base_prob)
+        target = min(0.95, 0.58 + 0.37 * sim)
+        return round(max(float(base_prob), 0.30 * float(base_prob) + 0.70 * target), 4)
+    # Verified negative precedent suppresses false positives cleanly
+    target = max(0.04, 0.42 * (1.0 - 0.85 * sim))
+    return round(min(float(base_prob), 0.30 * float(base_prob) + 0.70 * target), 4)
+
+
+def _compute_diagonal_fisher(
+    model: NAMPMv2,
+    rep_t: Dict[str, torch.Tensor],
+    max_samples: int = 256,
+) -> Dict[str, torch.Tensor]:
+    """Compute empirical diagonal Fisher Information on T0 replay data for principled EWC regularization."""
+    fisher: Dict[str, torch.Tensor] = {
+        name: torch.zeros_like(p, device=p.device)
+        for name, p in model.named_parameters()
+        if p.requires_grad
+    }
+    n = int(len(rep_t["y"]))
+    if n == 0:
+        return {k: torch.ones_like(v) for k, v in fisher.items()}
+
+    was_training = model.training
+    model.eval()
+    use_n = min(n, max_samples)
+    batch_sz = 64
+    n_batches = 0
+    for s in range(0, use_n, batch_sz):
+        e = min(use_n, s + batch_sz)
+        model.zero_grad(set_to_none=True)
+        o = model(
+            rep_t["e_i1"][s:e], rep_t["e_i2"][s:e],
+            rep_t["e_t1"][s:e], rep_t["e_t2"][s:e],
+            rep_t["q_i1"][s:e], rep_t["q_i2"][s:e],
+            rep_t["q_t1"][s:e], rep_t["q_t2"][s:e],
+            rep_t["cf"][s:e],
+        )
+        # Empirical Fisher from true log-likelihood gradients on T0
+        loss = F.binary_cross_entropy_with_logits(o["raw_logit"], rep_t["y"][s:e])
+        loss.backward()
+        for name, p in model.named_parameters():
+            if p.requires_grad and p.grad is not None:
+                fisher[name] += (p.grad.detach() ** 2)
+        n_batches += 1
+
+    model.zero_grad(set_to_none=True)
+    if was_training:
+        model.train()
+
+    if n_batches > 0:
+        all_means = [float((v / n_batches).mean().item()) for v in fisher.values()]
+        global_scale = max(float(np.mean(all_means)), 1e-8)
+        for name in fisher:
+            # Normalize around 1.0 and clamp outliers so no single parameter locks optimization
+            fisher[name] = torch.clamp((fisher[name] / n_batches) / global_scale, min=0.0, max=6.0)
+    return fisher
+
+
 class LiveDataLake:
-    """SQLite-backed Persistent Data Lake + Active Learning Queue + Continual Learning Manager."""
+    """SQLite-backed Persistent Data Lake + Active Learning Queue + Episodic Memory + Continual Learning Manager."""
 
     def __init__(
         self,
@@ -142,7 +250,15 @@ class LiveDataLake:
         self.lake_dir.mkdir(parents=True, exist_ok=True)
         self.versions_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.lake_dir / "lake.db"
+        self._precedent_cache: Optional[List[Dict[str, Any]]] = None
+        self._learned_proto_cache: Optional[Tuple[int, Optional[np.ndarray], Optional[np.ndarray]]] = None
+        self._learned_brands_cache: Optional[Tuple[int, set]] = None
         self._init_db()
+
+    def _invalidate_memory_caches(self) -> None:
+        self._precedent_cache = None
+        self._learned_proto_cache = None
+        self._learned_brands_cache = None
 
     @contextmanager
     def _connect(self):
@@ -400,7 +516,8 @@ class LiveDataLake:
             return qid
 
     def get_active_learning_queue(self, limit: int = 20) -> List[Dict[str, Any]]:
-        """Return highest-priority pending pairs ranked by combined uncertainty + OOD novelty."""
+        """Return maximally informative AND diverse pending pairs via MMR reranking + diagnostic reasons."""
+        fetch_k = max(limit * 4, 40)
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -408,12 +525,263 @@ class LiveDataLake:
                        pred_prob, uncertainty, ood_score, disagreement, domain, created_at
                 FROM uncertain_queue
                 WHERE status = 'pending'
-                ORDER BY (0.60 * uncertainty + 0.30 * ood_score + 0.10 * disagreement) DESC, created_at DESC
+                ORDER BY (0.55 * uncertainty + 0.30 * ood_score + 0.15 * disagreement) DESC, created_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (fetch_k,),
             ).fetchall()
-        return [dict(r) for r in rows]
+        if not rows:
+            return []
+
+        cands: List[Dict[str, Any]] = []
+        cand_toks: List[set] = []
+        for r in rows:
+            d = dict(r)
+            unc = float(d.get("uncertainty") or 0.0)
+            ood = float(d.get("ood_score") or 0.0)
+            dis = float(d.get("disagreement") or 0.0)
+            d["priority_score"] = round(0.55 * unc + 0.30 * ood + 0.15 * dis, 4)
+            # Explainable Vietnamese diagnostic hint telling the user WHY AI asks for review
+            if dis >= 0.42:
+                d["why_uncertain"] = "Ảnh và Tiêu đề mâu thuẫn mạnh (cần kiểm tra)"
+            elif ood >= 0.55:
+                d["why_uncertain"] = "Sản phẩm miền mới ngoài T0 (OOD cao)"
+            elif unc >= 0.72:
+                d["why_uncertain"] = "Xác suất sát ngưỡng 50% (rất phân vân)"
+            else:
+                d["why_uncertain"] = "Cặp biên thông tin cao giúp AI học nhanh"
+            cands.append(d)
+            toks = set(canonicalize_vn_title(f"{d['title_a']} {d['title_b']}").split())
+            cand_toks.append({t for t in toks if len(t) >= 2})
+
+        # Maximal Marginal Relevance (MMR) selection so users see diverse domains instead of 10 duplicate items!
+        selected_idx: List[int] = []
+        remaining = list(range(len(cands)))
+        lam = 0.70
+        while remaining and len(selected_idx) < limit:
+            if not selected_idx:
+                best_i = remaining.pop(0)
+                selected_idx.append(best_i)
+                continue
+            best_score = -1e9
+            best_pos = 0
+            for pos, idx in enumerate(remaining):
+                rel = cands[idx]["priority_score"]
+                t_i = cand_toks[idx]
+                max_red = 0.0
+                if t_i:
+                    for s_idx in selected_idx:
+                        t_s = cand_toks[s_idx]
+                        if t_s:
+                            jacc = len(t_i & t_s) / float(max(len(t_i | t_s), 1))
+                            if jacc > max_red:
+                                max_red = jacc
+                mmr = lam * rel - (1.0 - lam) * max_red
+                if mmr > best_score:
+                    best_score = mmr
+                    best_pos = pos
+            selected_idx.append(remaining.pop(best_pos))
+
+        return [cands[i] for i in selected_idx]
+
+    # ------------------------------------------------------------------
+    # 2b. Episodic Case-Based Memory, Dynamic Prototypes & Learned Brands
+    # ------------------------------------------------------------------
+    def _get_precedent_index(self) -> List[Dict[str, Any]]:
+        """Load human-verified labeled pairs into an in-memory episodic memory index for instant 1-shot recall."""
+        if self._precedent_cache is not None:
+            return self._precedent_cache
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT pair_id, title_a, title_b, label, source, confidence, domain, note, feat_blob
+                FROM labeled_pairs
+                WHERE source = 'human_feedback'
+                ORDER BY created_at DESC
+                LIMIT 500
+                """
+            ).fetchall()
+        idx_list: List[Dict[str, Any]] = []
+        for r in rows:
+            try:
+                d = unpack_pair_feature_blob(r["feat_blob"])
+                et1 = d["e_t1"].astype(np.float32)
+                et2 = d["e_t2"].astype(np.float32)
+                n1 = float(np.linalg.norm(et1))
+                n2 = float(np.linalg.norm(et2))
+                if n1 > 1e-6:
+                    et1 = et1 / n1
+                if n2 > 1e-6:
+                    et2 = et2 / n2
+                idx_list.append(
+                    {
+                        "pair_id": r["pair_id"],
+                        "title_a": r["title_a"],
+                        "title_b": r["title_b"],
+                        "canon_a": canonicalize_vn_title(r["title_a"]),
+                        "canon_b": canonicalize_vn_title(r["title_b"]),
+                        "label": int(r["label"]),
+                        "domain": r["domain"],
+                        "note": r["note"],
+                        "e_t1": et1,
+                        "e_t2": et2,
+                    }
+                )
+            except Exception:
+                continue
+        self._precedent_cache = idx_list
+        return idx_list
+
+    def recall_precedent(
+        self,
+        e_t1: Optional[np.ndarray],
+        e_t2: Optional[np.ndarray],
+        title_a: str,
+        title_b: str,
+        min_sim: float = 0.88,
+    ) -> Dict[str, Any]:
+        """Retrieve closest human-verified precedent pair for instant 1-shot case-based reasoning."""
+        empty = {"matched": False}
+        if not (title_a or "").strip() or not (title_b or "").strip():
+            return empty
+        mem = self._get_precedent_index()
+        if not mem:
+            return empty
+
+        ca = canonicalize_vn_title(title_a)
+        cb = canonicalize_vn_title(title_b)
+        v1 = None if e_t1 is None else (e_t1.astype(np.float32) / max(float(np.linalg.norm(e_t1)), 1e-6))
+        v2 = None if e_t2 is None else (e_t2.astype(np.float32) / max(float(np.linalg.norm(e_t2)), 1e-6))
+
+        best: Optional[Dict[str, Any]] = None
+        best_sim = 0.0
+
+        for m in mem:
+            # Fast exact canonical match check (both orientations)
+            exact = (ca == m["canon_a"] and cb == m["canon_b"]) or (ca == m["canon_b"] and cb == m["canon_a"])
+            if exact:
+                sim = 1.0
+                best_sim = 1.0
+                best = m
+                break
+
+            if v1 is None or v2 is None:
+                continue
+            fwd_emb = 0.5 * (float(np.dot(v1, m["e_t1"])) + float(np.dot(v2, m["e_t2"])))
+            rev_emb = 0.5 * (float(np.dot(v1, m["e_t2"])) + float(np.dot(v2, m["e_t1"])))
+            if fwd_emb >= rev_emb:
+                emb_sim = fwd_emb
+                pair_orient = ((title_a, m["title_a"]), (title_b, m["title_b"]))
+            else:
+                emb_sim = rev_emb
+                pair_orient = ((title_a, m["title_b"]), (title_b, m["title_a"]))
+
+            if emb_sim < min_sim:
+                continue
+
+            # Strict half-by-half lexical & numeric-SKU alignment so a precedent on 128GB never fires on 256GB!
+            la = compute_lexical_alignment_features(pair_orient[0][0], pair_orient[0][1])
+            lb = compute_lexical_alignment_features(pair_orient[1][0], pair_orient[1][1])
+            if la["alnum_conflict_ratio"] > 0.15 or lb["alnum_conflict_ratio"] > 0.15:
+                continue
+            min_cont = min(la["tok_containment"], lb["tok_containment"])
+            if min_cont < 0.72:
+                continue
+            # Also confirm neither side has a hard SKU contradiction vs the stored precedent item
+            if verify_sku_consistency(pair_orient[0][0], pair_orient[0][1])["has_conflict"]:
+                continue
+            if verify_sku_consistency(pair_orient[1][0], pair_orient[1][1])["has_conflict"]:
+                continue
+
+            combined_sim = 0.55 * emb_sim + 0.45 * min_cont
+            if combined_sim > best_sim:
+                best_sim = combined_sim
+                best = m
+
+        if best is None:
+            return empty
+        verdict = "CÙNG sản phẩm" if best["label"] == 1 else "KHÁC sản phẩm"
+        return {
+            "matched": True,
+            "pair_id": best["pair_id"],
+            "label": best["label"],
+            "similarity": round(float(best_sim), 4),
+            "title_a": best["title_a"],
+            "title_b": best["title_b"],
+            "note": best["note"],
+            "reason": f"Ghi nhớ từ bài học đã dạy ({verdict}, độ khớp {best_sim * 100:.0f}%)",
+        }
+
+    def get_learned_prototypes(self, max_protos: int = 160) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Build compact normalized visual/text domain prototypes from newly learned items & human-taught pairs."""
+        with self._connect() as conn:
+            n_items = int(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0])
+            n_pairs = int(conn.execute("SELECT COUNT(*) FROM labeled_pairs").fetchone()[0])
+        cache_key = n_items * 100000 + n_pairs
+        if self._learned_proto_cache is not None and self._learned_proto_cache[0] == cache_key:
+            return self._learned_proto_cache[1], self._learned_proto_cache[2]
+
+        img_vecs: List[np.ndarray] = []
+        txt_vecs: List[np.ndarray] = []
+
+        with self._connect() as conn:
+            # Prefer recent live items across domains
+            i_rows = conn.execute(
+                "SELECT emb_img, emb_txt FROM items ORDER BY created_at DESC LIMIT ?",
+                (max_protos,),
+            ).fetchall()
+            for r in i_rows:
+                ei = _blob_to_arr(r["emb_img"])
+                et = _blob_to_arr(r["emb_txt"])
+                if ei is not None and float(np.linalg.norm(ei)) > 1e-5:
+                    img_vecs.append(ei / float(np.linalg.norm(ei)))
+                if et is not None and float(np.linalg.norm(et)) > 1e-5:
+                    txt_vecs.append(et / float(np.linalg.norm(et)))
+
+            # Also harvest prototypes from verified human feedback pairs so taught domains immediately reduce OOD!
+            p_rows = conn.execute(
+                "SELECT feat_blob FROM labeled_pairs WHERE source = 'human_feedback' ORDER BY created_at DESC LIMIT 80"
+            ).fetchall()
+            for r in p_rows:
+                try:
+                    d = unpack_pair_feature_blob(r["feat_blob"])
+                    for k_i in ("e_i1", "e_i2"):
+                        v = d[k_i]
+                        nv = float(np.linalg.norm(v))
+                        if nv > 1e-5:
+                            img_vecs.append(v / nv)
+                    for k_t in ("e_t1", "e_t2"):
+                        v = d[k_t]
+                        nv = float(np.linalg.norm(v))
+                        if nv > 1e-5:
+                            txt_vecs.append(v / nv)
+                except Exception:
+                    continue
+
+        p_img = np.stack(img_vecs[:max_protos], axis=0).astype(np.float32) if img_vecs else None
+        p_txt = np.stack(txt_vecs[:max_protos], axis=0).astype(np.float32) if txt_vecs else None
+        self._learned_proto_cache = (cache_key, p_img, p_txt)
+        return p_img, p_txt
+
+    def discover_emerging_brands(self, min_freq: int = 2) -> set:
+        """Self-growing brand lexicon: automatically promote recurring zero-shot brand entities seen in LiveDataLake."""
+        with self._connect() as conn:
+            n_items = int(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0])
+            if self._learned_brands_cache is not None and self._learned_brands_cache[0] == n_items:
+                return set(self._learned_brands_cache[1])
+            rows = conn.execute("SELECT title FROM items ORDER BY created_at DESC LIMIT 600").fetchall()
+
+        counts: Dict[str, int] = {}
+        for r in rows:
+            attrs = extract_text_attributes(r["title"])
+            if attrs.get("brands"):
+                continue  # Already known in static registry
+            for zb in attrs.get("zeroshot_brands", []):
+                counts[zb] = counts.get(zb, 0) + 1
+
+        learned = {b for b, cnt in counts.items() if cnt >= min_freq}
+        self._learned_brands_cache = (n_items, learned)
+        return set(learned)
 
     def submit_feedback(
         self,
@@ -430,7 +798,10 @@ class LiveDataLake:
         confidence: float = 1.0,
         weight: float = 2.5,
     ) -> Dict[str, Any]:
-        """Record a verified feedback pair (human correction or confirmed match) for continual learning."""
+        """Record a verified feedback pair (human correction or confirmed match) for continual learning.
+
+        DB-level safety invariant: `teacher_pseudo` can NEVER overwrite an existing `human_feedback` label.
+        """
         lbl = 1 if int(label) > 0 else 0
         now = datetime.now().isoformat(timespec="seconds")
 
@@ -450,8 +821,17 @@ class LiveDataLake:
                 raise ValueError("feat_blob is required when submitting feedback outside an existing queue_id")
 
             pkey = _pair_key(title_a, title_b)
-            existing = conn.execute("SELECT pair_id FROM labeled_pairs WHERE pair_key = ?", (pkey,)).fetchone()
+            existing = conn.execute("SELECT pair_id, label, source FROM labeled_pairs WHERE pair_key = ?", (pkey,)).fetchone()
             if existing is not None:
+                # Hard invariant: never allow automated teacher pseudo-labels to overwrite verified human labels!
+                if existing["source"] == "human_feedback" and source != "human_feedback":
+                    return {
+                        "pair_id": existing["pair_id"],
+                        "label": int(existing["label"]),
+                        "source": "human_feedback",
+                        "domain": domain,
+                        "preserved_human": True,
+                    }
                 pid = existing["pair_id"]
                 conn.execute(
                     """
@@ -481,6 +861,7 @@ class LiveDataLake:
             if queue_id:
                 conn.execute("UPDATE uncertain_queue SET status = 'resolved' WHERE queue_id = ?", (queue_id,))
 
+        self._invalidate_memory_caches()
         return {"pair_id": pid, "label": lbl, "source": source, "domain": domain}
 
     # ------------------------------------------------------------------
@@ -531,19 +912,23 @@ class LiveDataLake:
         text_pairs = [(valid[a]["title"], valid[b]["title"]) for a, b in cand_pairs]
         ce_scores = cross_reranker.score_pairs(text_pairs, batch_size=32, symmetric=True)
 
+        learned_brands = self.discover_emerging_brands()
         added_pos = 0
         added_neg = 0
+        queued_uncertain = 0
+        max_uncertain = 12
         for (a, b), ce in zip(cand_pairs, ce_scores):
             if added_pos + added_neg >= max_pairs:
                 break
             ta, tb = valid[a]["title"], valid[b]["title"]
             oa, ob = valid[a].get("ocr_text", ""), valid[b].get("ocr_text", "")
-            aud = verify_sku_consistency(ta, tb, ocr_a=oa, ocr_b=ob)
+            aud = verify_sku_consistency(ta, tb, ocr_a=oa, ocr_b=ob, learned_brands=learned_brands)
             teacher_raw = float(ce["combined_text_prob"])
             ci = float(sim_i[a, b])
             has_both_img = bool(q_imgs[a, 0] < 0.5 and q_imgs[b, 0] < 0.5)
             teacher_comb = (0.72 * teacher_raw + 0.28 * max(0.0, ci)) if has_both_img else teacher_raw
             teacher_cal = apply_sku_calibration(teacher_comb, aud)
+            mod_disagree = abs(teacher_raw - max(0.0, ci)) if has_both_img else 0.0
 
             cf_vec = np.array(
                 [
@@ -562,42 +947,63 @@ class LiveDataLake:
                 cf_vec,
             )
 
-            # High-confidence pseudo-positive: strong Cross-Encoder + lexical agreement + ZERO SKU conflict
+            # High-confidence pseudo-positive: strong Cross-Encoder + lexical + visual agreement + ZERO SKU/brand conflict
+            vis_ok_for_pos = (not has_both_img) or (ci >= 0.35)
             if (
                 (not aud["has_conflict"])
                 and teacher_cal >= pos_threshold
                 and ce["tok_containment"] >= 0.45
-                and ce["alnum_conflict_ratio"] <= 0.20
+                and ce["alnum_conflict_ratio"] <= 0.18
+                and vis_ok_for_pos
             ):
-                # Never overwrite an existing human_feedback label
-                with self._connect() as conn:
-                    pkey = _pair_key(ta, tb)
-                    if conn.execute("SELECT 1 FROM labeled_pairs WHERE pair_key = ? AND source = 'human_feedback'", (pkey,)).fetchone():
-                        continue
-                self.submit_feedback(
+                res_fb = self.submit_feedback(
                     ta, tb, label=1, feat_blob=blob, ocr_a=oa, ocr_b=ob,
                     domain=domain, note=f"Auto-harvested positive (teacher={teacher_cal:.3f})",
-                    source="teacher_pseudo", confidence=teacher_cal, weight=1.0,
+                    source="teacher_pseudo", confidence=teacher_cal,
+                    weight=round(float(np.clip(0.75 + 0.50 * (teacher_cal - pos_threshold), 0.75, 1.10)), 3),
                 )
-                added_pos += 1
-            # High-confidence hard pseudo-negative: explicit SKU conflict OR very low teacher score
-            elif aud["has_conflict"] or teacher_cal <= neg_threshold:
-                with self._connect() as conn:
-                    pkey = _pair_key(ta, tb)
-                    if conn.execute("SELECT 1 FROM labeled_pairs WHERE pair_key = ? AND source = 'human_feedback'", (pkey,)).fetchone():
-                        continue
+                if not res_fb.get("preserved_human"):
+                    added_pos += 1
+            # High-confidence hard pseudo-negative: explicit SKU/brand conflict OR very low teacher score
+            # Cap extreme negative skew so harvester never floods SQLite with 8:1 negatives over positives!
+            elif (aud["has_conflict"] or teacher_cal <= neg_threshold) and added_neg < max(12, added_pos * 3 + 4):
                 reason = aud["conflicts"][0]["title"] if aud["has_conflict"] else f"teacher={teacher_cal:.3f}"
-                self.submit_feedback(
+                res_fb = self.submit_feedback(
                     ta, tb, label=0, feat_blob=blob, ocr_a=oa, ocr_b=ob,
                     domain=domain, note=f"Auto-harvested hard negative ({reason})",
-                    source="teacher_pseudo", confidence=1.0 - teacher_cal, weight=1.1 if aud["has_conflict"] else 0.9,
+                    source="teacher_pseudo", confidence=1.0 - teacher_cal,
+                    weight=1.15 if aud["has_conflict"] else 0.85,
                 )
-                added_neg += 1
+                if not res_fb.get("preserved_human"):
+                    added_neg += 1
+            # Borderline / Modality-Disagreement pairs -> route straight to Active Learning Queue instead of discarding!
+            elif queued_uncertain < max_uncertain and ((0.28 < teacher_cal < 0.68) or mod_disagree >= 0.42):
+                p_cl = float(np.clip(teacher_cal, 1e-4, 1.0 - 1e-4))
+                ent = -(p_cl * np.log(p_cl) + (1.0 - p_cl) * np.log(1.0 - p_cl)) / 0.69314718
+                unc_est = float(np.clip(0.65 * ent + 0.35 * mod_disagree, 0.0, 1.0))
+                ood_pair = max(float(valid[a].get("ood_score") or 0.0), float(valid[b].get("ood_score") or 0.0))
+                qid = self.log_uncertain_pair(
+                    title_a=ta,
+                    title_b=tb,
+                    feat_blob=blob,
+                    pred_prob=teacher_cal,
+                    uncertainty=unc_est,
+                    ood_score=ood_pair,
+                    disagreement=mod_disagree,
+                    ocr_a=oa,
+                    ocr_b=ob,
+                    img_a_url=str(valid[a].get("image_url") or ""),
+                    img_b_url=str(valid[b].get("image_url") or ""),
+                    domain=domain,
+                )
+                if qid is not None:
+                    queued_uncertain += 1
 
         return {
             "harvested_total": added_pos + added_neg,
             "harvested_pos": added_pos,
             "harvested_neg": added_neg,
+            "queued_uncertain": queued_uncertain,
         }
 
     # ------------------------------------------------------------------
@@ -691,25 +1097,72 @@ class LiveDataLake:
             return {"auc": round(auc, 4), "f1": round(f1, 4), "loss": round(loss, 4), "raw_logits": o["raw_logit"], "probs": probs}
 
         t0_hold = _scale_dict(rep_src, pref="hold_")
-        tnew_eval_t = _scale_dict(eval_holdout_new) if eval_holdout_new is not None else _scale_dict(t_new)
 
-        # Save snapshot of old weights (for EWC L2 anchor + safe rollback if gate fails!)
+        # Stratified internal holdout validation when caller didn't pass an explicit eval_holdout_new:
+        # Prevents measuring mere training-set memorization on T_new and guards against pseudo-label drift!
+        used_internal_holdout = False
+        t_new_train = t_new
+        if eval_holdout_new is not None:
+            tnew_eval_t = _scale_dict(eval_holdout_new)
+        else:
+            pos_idx = np.where(t_new["y"] > 0.5)[0]
+            neg_idx = np.where(t_new["y"] <= 0.5)[0]
+            if t_new["n"] >= 12 and len(pos_idx) >= 4 and len(neg_idx) >= 4:
+                rng_split = np.random.default_rng(1337 + t_new["n"])
+                val_pos = rng_split.choice(pos_idx, size=max(2, len(pos_idx) // 4), replace=False)
+                val_neg = rng_split.choice(neg_idx, size=max(2, len(neg_idx) // 4), replace=False)
+                val_idx = np.sort(np.concatenate([val_pos, val_neg]))
+                tr_mask = np.ones(t_new["n"], dtype=bool)
+                tr_mask[val_idx] = False
+                tr_idx = np.where(tr_mask)[0]
+
+                def _slice_new(idxs: np.ndarray) -> Dict[str, Any]:
+                    sub: Dict[str, Any] = {
+                        k: t_new[k][idxs]
+                        for k in ("e_i1", "e_i2", "e_t1", "e_t2", "q_i1", "q_i2", "q_t1", "q_t2", "cross_feats", "y", "weight")
+                    }
+                    sub["sources"] = [t_new["sources"][int(i)] for i in idxs]
+                    sub["n"] = int(len(idxs))
+                    return sub
+
+                t_new_train = _slice_new(tr_idx)
+                tnew_eval_t = _scale_dict(_slice_new(val_idx))
+                used_internal_holdout = True
+            else:
+                tnew_eval_t = _scale_dict(t_new)
+
+        # Save snapshot of old weights + compute true Diagonal Fisher Information on T0 replay buffer (EWC!)
         old_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
         anchor_params = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
 
         before_t0 = _eval_t(model, t0_hold, th=0.50)
         before_new = _eval_t(model, tnew_eval_t, th=0.50)
 
-        # Build balanced Experience Replay + T_new training batch
+        # Build balanced Experience Replay + T_new_train batch
         n_rep_avail = len(rep_src["rep_y"])
-        n_rep_use = min(max_replay_samples, n_rep_avail, max(128, t_new["n"] * 4))
+        n_rep_use = min(max_replay_samples, n_rep_avail, max(128, t_new_train["n"] * 4))
         rng = np.random.default_rng(int(time.time()) % 100000)
         r_idx = rng.choice(n_rep_avail, size=n_rep_use, replace=False)
 
+        # Compute Diagonal Fisher Importance on T0 replay slice (~30ms on 139K-param NAMPMv2)
+        rep_fisher_slice = {
+            "e_i1": rep_src["rep_e_i1"][r_idx],
+            "e_i2": rep_src["rep_e_i2"][r_idx],
+            "e_t1": rep_src["rep_e_t1"][r_idx],
+            "e_t2": rep_src["rep_e_t2"][r_idx],
+            "q_i1": rep_src["rep_q_i1"][r_idx],
+            "q_i2": rep_src["rep_q_i2"][r_idx],
+            "q_t1": rep_src["rep_q_t1"][r_idx],
+            "q_t2": rep_src["rep_q_t2"][r_idx],
+            "cf": rep_src["rep_cf"][r_idx],
+            "y": rep_src["rep_y"][r_idx],
+        }
+        fisher_diag = _compute_diagonal_fisher(model, _scale_dict(rep_fisher_slice), max_samples=min(256, n_rep_use))
+
         # Repeat T_new slightly so T_new gradients have ~40-50% share of each epoch against T0 replay!
-        repeat_k = max(1, min(6, int(round((0.8 * n_rep_use) / max(1, t_new["n"])))))
+        repeat_k = max(1, min(6, int(round((0.8 * n_rep_use) / max(1, t_new_train["n"])))))
         def _cat_field(k_new: str, k_rep: str) -> np.ndarray:
-            arr_new = np.tile(t_new[k_new], (repeat_k,) + (1,) * (t_new[k_new].ndim - 1))
+            arr_new = np.tile(t_new_train[k_new], (repeat_k,) + (1,) * (t_new_train[k_new].ndim - 1))
             return np.concatenate([arr_new, rep_src[k_rep][r_idx]], axis=0).astype(np.float32)
 
         mix_np = {
@@ -722,22 +1175,57 @@ class LiveDataLake:
             "q_t1": _cat_field("q_t1", "rep_q_t1"),
             "q_t2": _cat_field("q_t2", "rep_q_t2"),
             "cf": _cat_field("cross_feats", "rep_cf"),
-            "y": np.concatenate([np.tile(t_new["y"], repeat_k), rep_src["rep_y"][r_idx]], axis=0).astype(np.float32),
+            "y": np.concatenate([np.tile(t_new_train["y"], repeat_k), rep_src["rep_y"][r_idx]], axis=0).astype(np.float32),
         }
-        # Class-balance T_new minority class (up to 3x) so self-learning learns positives & hard negatives equally well
-        y_new_arr = t_new["y"]
-        n_pos_new = max(1, int((y_new_arr > 0.5).sum()))
-        n_neg_new = max(1, int((y_new_arr <= 0.5).sum()))
-        pos_boost = min(3.0, max(1.0, n_neg_new / float(n_pos_new)))
-        neg_boost = min(3.0, max(1.0, n_pos_new / float(n_neg_new)))
-        bal_w_new = np.where(y_new_arr > 0.5, t_new["weight"] * pos_boost, t_new["weight"] * neg_boost).astype(np.float32)
+        # Exact 50/50 effective-weight class balancing on T_new (prevents negative logit drift under skewed auto-harvesting!)
+        # AND cap pseudo-label total dominance when gold human labels exist!
+        y_new_arr = t_new_train["y"]
+        src_arr = np.array(t_new_train["sources"])
+        is_human = src_arr == "human_feedback"
+        base_w = t_new_train["weight"].astype(np.float32).copy()
+        if is_human.any() and (~is_human).any():
+            # Prevent hundreds of noisy pseudo-pairs from drowning out verified human feedback!
+            sum_h = float(base_w[is_human].sum())
+            sum_p = float(base_w[~is_human].sum())
+            max_pseudo_budget = max(sum_h * 1.6, 12.0)
+            if sum_p > max_pseudo_budget:
+                base_w[~is_human] *= (max_pseudo_budget / max(sum_p, 1e-6))
+        elif not is_human.any():
+            # Pure pseudo-label batch: use softer learning weight + stronger EWC stability to resist confirmation bias
+            base_w *= 0.70
 
-        mix_w = np.concatenate([np.tile(bal_w_new, repeat_k), np.ones((n_rep_use,), dtype=np.float32)], axis=0)
+        pos_mask_new = y_new_arr > 0.5
+        neg_mask_new = ~pos_mask_new
+        bal_w_new = base_w.copy()
+        if pos_mask_new.any() and neg_mask_new.any():
+            sw_pos = float(base_w[pos_mask_new].sum())
+            sw_neg = float(base_w[neg_mask_new].sum())
+            sw_target = 0.5 * (sw_pos + sw_neg)
+            pos_scale = float(np.clip(sw_target / max(sw_pos, 1e-6), 0.35, 6.0))
+            neg_scale = float(np.clip(sw_target / max(sw_neg, 1e-6), 0.35, 6.0))
+            bal_w_new = np.where(pos_mask_new, base_w * pos_scale, base_w * neg_scale).astype(np.float32)
+
+        # Also balance T0 Experience Replay weights 50/50 so replay negatives don't bias the decision threshold!
+        rep_y_sel = rep_src["rep_y"][r_idx]
+        rep_pos_m = rep_y_sel > 0.5
+        rep_neg_m = ~rep_pos_m
+        rep_w = np.ones((n_rep_use,), dtype=np.float32)
+        if rep_pos_m.any() and rep_neg_m.any():
+            n_rp = float(rep_pos_m.sum())
+            n_rn = float(rep_neg_m.sum())
+            rep_w = np.where(
+                rep_pos_m,
+                min(2.5, n_rep_use / (2.0 * n_rp)),
+                min(2.5, n_rep_use / (2.0 * n_rn)),
+            ).astype(np.float32)
+
+        mix_w = np.concatenate([np.tile(bal_w_new, repeat_k), rep_w], axis=0)
         mix_t = _scale_dict(mix_np)
         w_t = torch.from_numpy(mix_w).to(device)
 
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-2)
         n_mix = len(mix_t["y"])
+        eff_anchor_lambda = anchor_lambda * (1.5 if not is_human.any() else 1.0)
 
         for _ in range(epochs):
             model.train()
@@ -752,12 +1240,13 @@ class LiveDataLake:
                 y_b = mix_t["y"][idx]
                 y_sm = y_b * 0.96 + 0.02
                 loss_bce = (F.binary_cross_entropy_with_logits(o["raw_logit"], y_sm, reduction="none") * w_t[idx]).mean()
-                # EWC-like L2 Anchor penalty preventing catastrophic forgetting of T0!
-                anchor_pen = torch.tensor(0.0, device=device)
+                # Principled Diagonal Fisher EWC penalty: protects T0-critical weights while freeing adapter plasticity!
+                ewc_pen = torch.tensor(0.0, device=device)
                 for name, p in model.named_parameters():
                     if p.requires_grad and name in anchor_params:
-                        anchor_pen = anchor_pen + ((p - anchor_params[name]) ** 2).mean()
-                loss = loss_bce + anchor_lambda * anchor_pen
+                        f_imp = 0.25 + 0.75 * fisher_diag.get(name, 1.0)
+                        ewc_pen = ewc_pen + (f_imp * ((p - anchor_params[name]) ** 2)).mean()
+                loss = loss_bce + eff_anchor_lambda * ewc_pen
 
                 opt.zero_grad()
                 loss.backward()
@@ -833,6 +1322,8 @@ class LiveDataLake:
             "tnew_before": {"auc": before_new["auc"], "f1": before_new["f1"], "loss": before_new["loss"]},
             "tnew_after": {"auc": after_new["auc"], "f1": after_new["f1"], "loss": after_new["loss"]},
             "temperature": round(float(new_temp), 4),
+            "used_internal_holdout": used_internal_holdout,
+            "used_diagonal_fisher_ewc": True,
             "elapsed_sec": round(time.perf_counter() - t0_time, 2),
             "notes": note,
         }
@@ -845,9 +1336,13 @@ class LiveDataLake:
     def rollback_version(self, model: NAMPMv2, version_id: str, device: str = "cpu") -> Dict[str, Any]:
         with self._connect() as conn:
             row = conn.execute("SELECT * FROM model_versions WHERE version_id = ?", (version_id,)).fetchone()
-        if row is None or not row["checkpoint_path"] or not Path(row["checkpoint_path"]).exists():
+        if row is None or not row["checkpoint_path"]:
             raise ValueError(f"Version checkpoint {version_id} not available")
-        ck = torch.load(row["checkpoint_path"], map_location=device, weights_only=False)
+        ckpt_path = Path(row["checkpoint_path"]).resolve()
+        vers_root = self.versions_dir.resolve()
+        if (not ckpt_path.exists()) or (not ckpt_path.is_relative_to(vers_root)):
+            raise ValueError(f"Version checkpoint {version_id} not available or outside versions directory")
+        ck = torch.load(ckpt_path, map_location=device, weights_only=False)
         model.load_state_dict(ck["state_dict"])
         model.eval()
         return {"rolled_back_to": version_id, "temperature": ck.get("temperature", 1.0)}
@@ -1080,8 +1575,28 @@ class LiveDataLake:
                 zf.writestr("05_live_lake_sync.db", db_bytes)
         return buf.getvalue()
 
-    def merge_from_sqlite_bytes(self, db_bytes: bytes) -> Dict[str, Any]:
-        """Losslessly merge another teammate's SQLite LiveDataLake into this machine (dedup + preserve timestamps & GPU vectors)."""
+    def merge_from_sqlite_bytes(self, db_bytes: bytes, max_bytes: int = 50 * 1024 * 1024, max_rows: int = 5000) -> Dict[str, Any]:
+        """Losslessly merge another teammate's SQLite LiveDataLake into this machine with strict integrity validation."""
+        if not db_bytes or len(db_bytes) < 100:
+            raise ValueError("File SQLite rỗng hoặc bị hỏng.")
+        if len(db_bytes) > max_bytes:
+            raise ValueError(f"File SQLite vượt quá giới hạn an toàn ({max_bytes // (1024 * 1024)} MB).")
+        if not db_bytes.startswith(b"SQLite format 3\x00"):
+            raise ValueError("File tải lên không đúng định dạng cơ sở dữ liệu SQLite 3 hợp lệ.")
+
+        def _safe_url(u: Any) -> str:
+            s = str(u or "").strip()
+            return s if s.lower().startswith(("http://", "https://")) else ""
+
+        def _valid_pair_blob(blob: Any) -> bool:
+            if not isinstance(blob, (bytes, bytearray)) or len(blob) == 0 or len(blob) > 512 * 1024:
+                return False
+            try:
+                d = unpack_pair_feature_blob(bytes(blob))
+                return all(k in d for k in ("e_i1", "e_i2", "e_t1", "e_t2", "q_i1", "q_i2", "q_t1", "q_t2", "cross_feats"))
+            except Exception:
+                return False
+
         tmp_path = None
         items_added = items_skipped = 0
         pairs_added = pairs_updated = pairs_skipped = 0
@@ -1092,15 +1607,17 @@ class LiveDataLake:
             os.close(fd)
             Path(tmp_path).write_bytes(db_bytes)
 
-            ext_conn = sqlite3.connect(tmp_path)
+            ext_conn = sqlite3.connect(f"file:{tmp_path}?mode=ro", uri=True)
             ext_conn.row_factory = sqlite3.Row
             try:
                 ext_tables = {r[0] for r in ext_conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                ext_items = ext_conn.execute("SELECT * FROM items").fetchall() if "items" in ext_tables else []
-                ext_pairs = ext_conn.execute("SELECT * FROM labeled_pairs").fetchall() if "labeled_pairs" in ext_tables else []
-                ext_queue = ext_conn.execute("SELECT * FROM uncertain_queue WHERE status = 'pending'").fetchall() if "uncertain_queue" in ext_tables else []
+                ext_items = ext_conn.execute("SELECT * FROM items LIMIT ?", (max_rows,)).fetchall() if "items" in ext_tables else []
+                ext_pairs = ext_conn.execute("SELECT * FROM labeled_pairs LIMIT ?", (max_rows,)).fetchall() if "labeled_pairs" in ext_tables else []
+                ext_queue = ext_conn.execute("SELECT * FROM uncertain_queue WHERE status = 'pending' LIMIT ?", (max_rows,)).fetchall() if "uncertain_queue" in ext_tables else []
             finally:
                 ext_conn.close()
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(f"Không thể đọc cơ sở dữ liệu SQLite tải lên: {exc}") from exc
         finally:
             if tmp_path and os.path.exists(tmp_path):
                 try:
@@ -1109,7 +1626,7 @@ class LiveDataLake:
                     pass
 
         with self._connect() as conn:
-            # 1. Merge items (dedup by dedup_key, preserve original created_at & embeddings!)
+            # 1. Merge items (dedup by dedup_key, preserve original created_at & embeddings, sanitize URLs!)
             for r in ext_items:
                 dkey = r["dedup_key"]
                 exists = conn.execute("SELECT item_id FROM items WHERE dedup_key = ?", (dkey,)).fetchone()
@@ -1128,15 +1645,18 @@ class LiveDataLake:
                     """,
                     (
                         new_id, dkey, r["title"], r["ocr_text"], r["price"], r["source"],
-                        r["page_url"], r["category"], r["variants_json"], "",
-                        r["image_url"], r["ood_score"], r["emb_img"], r["emb_txt"],
+                        _safe_url(r["page_url"]), r["category"], r["variants_json"], "",
+                        _safe_url(r["image_url"]), r["ood_score"], r["emb_img"], r["emb_txt"],
                         r["q_img"], r["q_txt"], r["created_at"],
                     ),
                 )
                 items_added += 1
 
-            # 2. Merge labeled_pairs (dedup by pair_key; human_feedback upgrades teacher_pseudo!)
+            # 2. Merge labeled_pairs (dedup by pair_key; validate feat_blob; human_feedback upgrades teacher_pseudo!)
             for r in ext_pairs:
+                if not _valid_pair_blob(r["feat_blob"]):
+                    pairs_skipped += 1
+                    continue
                 pkey = r["pair_key"]
                 existing = conn.execute("SELECT pair_id, source FROM labeled_pairs WHERE pair_key = ?", (pkey,)).fetchone()
                 if existing is not None:
@@ -1173,6 +1693,8 @@ class LiveDataLake:
 
             # 3. Merge pending uncertain_queue pairs
             for r in ext_queue:
+                if not _valid_pair_blob(r["feat_blob"]):
+                    continue
                 pkey = r["pair_key"]
                 if conn.execute("SELECT 1 FROM labeled_pairs WHERE pair_key = ? AND source = 'human_feedback'", (pkey,)).fetchone():
                     continue
@@ -1188,12 +1710,13 @@ class LiveDataLake:
                     """,
                     (
                         new_qid, pkey, r["title_a"], r["title_b"], r["ocr_a"], r["ocr_b"],
-                        r["img_a_url"], r["img_b_url"], r["pred_prob"], r["uncertainty"],
+                        _safe_url(r["img_a_url"]), _safe_url(r["img_b_url"]), r["pred_prob"], r["uncertainty"],
                         r["ood_score"], r["disagreement"], r["domain"], r["feat_blob"], r["created_at"],
                     ),
                 )
                 queue_added += 1
 
+        self._invalidate_memory_caches()
         return {
             "mode": "sqlite_lossless_sync",
             "items_added": items_added,

@@ -38,6 +38,11 @@ function esc(str) {
     .replaceAll("'", '&#39;');
 }
 
+function safeHttpUrl(raw, fallback = '#') {
+  const s = String(raw || '').trim();
+  return /^https?:\/\//i.test(s) ? s : fallback;
+}
+
 function parsePriceNum(raw) {
   if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return Math.round(raw);
   const s = String(raw || '').trim();
@@ -604,7 +609,7 @@ function renderShopRowHtml(item, idx, targetPriceNum, isConflict = false) {
   const reasonHtml = isConflict && item.sku_audit?.conflicts?.length
     ? `<div class="shop-reason">${esc(item.sku_audit.conflicts.map((c) => `${c.title}: ${c.detail}`).join(' · '))}</div>`
     : '';
-  const href = item.page_url && item.page_url.startsWith('http') ? item.page_url : `${state.serverUrl}/`;
+  const href = safeHttpUrl(item.page_url, `${state.serverUrl}/`);
 
   return `
     <a class="shop-row${isBest ? ' is-best' : ''}" href="${esc(href)}" target="_blank" rel="noopener noreferrer">
@@ -706,7 +711,7 @@ function renderScreenResults() {
             : (g.min_price ? `<span class="tag">${esc(g.min_price)}</span>` : '');
           const members = (g.items || [])
             .map((m) => `
-              <a class="group-member" href="${esc(m.page_url || '#')}" target="_blank" rel="noopener noreferrer">
+              <a class="group-member" href="${esc(safeHttpUrl(m.page_url))}" target="_blank" rel="noopener noreferrer">
                 <img class="group-thumb" src="${esc(m.image_url)}" alt="" loading="lazy">
                 <div style="min-width:0;">
                   <div class="shop-title">${esc(m.title)}</div>

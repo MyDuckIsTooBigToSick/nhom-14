@@ -125,6 +125,7 @@ PRODUCT_TYPES: List[Tuple[str, str, List[str]]] = [
     ("sandals", "Dép / Xăng đan", [r"\bxang dan\b", r"\bdep\b", r"\bsandal\b"]),
     ("socks", "Tất / Vớ", [r"\bdoi tat\b", r"\btat dai\b", r"\bvo\b", r"\bsocks\b"]),
     ("bag", "Túi xách / Balo", [r"\btui deo\b", r"\btui xach\b", r"\bbalo\b", r"\bbackpack\b"]),
+    ("diaper", "Bỉm / Tã trẻ em", [r"\bbim quan\b", r"\bbim dan\b", r"\bbim\b", r"\bta quan\b", r"\bta dan\b", r"\bta vai\b", r"\bdiaper\b"]),
 ]
 
 # Accessory / consumable head indicators for domain-agnostic Accessory-vs-Main-Device conflict detection
@@ -402,6 +403,220 @@ IGNORE_EXACT_CODES = {
     "12A", "UP02", "V1", "V2", "V3",
 }
 
+# Common Vietnamese & e-commerce generic/descriptor/origin words that are NEVER standalone unknown brand names
+_NON_BRAND_WORDS: Set[str] = {
+    # Vietnamese product / descriptor / promo vocabulary
+    "san", "pham", "chinh", "hang", "moi", "nhat", "cao", "cap", "gia", "re", "soc", "sieu",
+    "tot", "dep", "ben", "nhe", "nho", "lon", "dai", "ngan", "day", "mong", "cung", "mem",
+    "sac", "net", "muot", "thom", "mat", "nong", "lanh", "am", "kho", "dau", "mun", "trang",
+    "den", "xanh", "do", "vang", "hong", "tim", "nau", "bac", "xam", "kem", "sua", "nuoc",
+    "gel", "bot", "tinh", "chat", "dau", "son", "duong", "rua", "tay", "tam", "goi", "xa",
+    "chong", "nang", "tham", "nhon", "diu", "nhe", "sach", "sau", "cap", "am", "phuc", "hoi",
+    "may", "tinh", "xach", "ban", "phim", "chuot", "tai", "nghe", "loa", "dien", "thoai",
+    "dong", "ho", "thong", "minh", "khong", "day", "co", "hoc", "co", "khi", "noi", "chien",
+    "chao", "bep", "loc", "khi", "hut", "bui", "lau", "nha", "ui", "la", "hoi", "xay", "ep",
+    "giay", "dep", "ao", "quan", "mu", "non", "tui", "balo", "vo", "tat", "vot", "cau", "long",
+    "dan", "ca", "phe", "tra", "bia", "thung", "loc", "hop", "chai", "tuyp", "hu", "binh",
+    "goi", "vien", "mieng", "chiec", "cai", "doi", "cuon", "combo", "set", "bo", "cap", "qua",
+    "tang", "kem", "cho", "dung", "danh", "thay", "the", "phu", "kien", "linh", "op", "lung",
+    "kinh", "cuong", "luc", "bao", "da", "day", "nguon", "muc", "in", "loi", "mang", "cam",
+    "hanh", "trinh", "o", "to", "xe", "nhot", "bom", "lop", "nguyen", "seal", "fullbox",
+    "nhap", "khau", "noi", "dia", "quoc", "te", "viet", "nam", "nhat", "han", "trung", "my",
+    "duc", "phap", "anh", "uc", "thai", "lan", "dai", "loan", "da", "lat", "buon", "thuot",
+    "dat", "ha", "hcm", "tphcm", "sai", "gon", "freeship", "voucher", "flash", "sale", "mall",
+    "auth", "xtra", "hoa", "toc", "giao", "nhanh", "uy", "tin", "cam", "ket", "hoan", "xu",
+    "phien", "ban", "loai", "mau", "size", "co", "kich", "thuoc", "cong", "suat", "dung", "tich",
+    "khoi", "luong", "trong", "luong", "huong", "vi", "khong", "duong", "it", "tuoi", "tiet",
+    "trung", "rang", "moc", "hat", "uong", "thuc", "bo", "sung", "sinh", "hoc", "van", "phong",
+    "don", "giay", "ngu", "mat", "na", "moi", "toc", "toan", "than", "nam", "nu", "tre", "em",
+    "be", "nguoi", "gia", "dinh", "chuyen", "dung", "da", "nang", "gap", "gon", "mini", "to",
+    "nho", "xinh", "chuan", "tem", "phieu", "hanh", "thang", "ngay", "gio", "de", "su", "chup",
+    "nhet", "chong", "on", "xuyen", "am", "tu", "tinh", "mach", "xuoi", "nguoc", "nhom", "nhua",
+    "inox", "thep", "go", "tu", "nhien", "vai", "cotton", "da", "pu", "silicone", "silicon",
+    "trong", "suot", "nham", "bong", "li", "mo", "kem", "thoi", "nuoc", "sap", "ban", "chay",
+    "nhieu", "phan", "chiet", "tach", "le", "si", "kho", "xa", "deal", "hot", "top", "best",
+    # Common English product/spec/tier descriptors (NOT brands!)
+    "laptop", "notebook", "gaming", "office", "wireless", "bluetooth", "mechanical", "keyboard",
+    "mouse", "headphone", "headset", "earbuds", "earphone", "speaker", "camera", "dashcam",
+    "printer", "laser", "scanner", "monitor", "screen", "display", "tablet", "phone", "smartphone",
+    "watch", "smartwatch", "charger", "adapter", "cable", "case", "cover", "protector", "glass",
+    "filter", "cartridge", "toner", "serum", "cream", "lotion", "cleanser", "foaming", "hydrating",
+    "moisturizing", "moisturizer", "sunscreen", "sunblock", "shampoo", "conditioner", "wash",
+    "scrub", "mask", "balm", "lipstick", "tint", "perfume", "oil", "water", "micellar", "acid",
+    "vitamin", "retinol", "niacinamide", "salicylic", "hyaluronic", "collagen", "peptide", "zinc",
+    "milk", "protein", "whey", "coffee", "matcha", "tea", "beer", "fish", "omega", "vitamin",
+    "shoe", "shoes", "sneaker", "sneakers", "running", "sport", "sports", "jacket", "hoodie",
+    "shirt", "pants", "hat", "cap", "helmet", "sandal", "socks", "bag", "backpack", "guitar",
+    "acoustic", "classic", "electric", "badminton", "racket", "vacuum", "robot", "purifier",
+    "fryer", "iron", "steam", "blender", "stove", "pan", "pot", "motor", "compressor", "pump",
+    "pro", "max", "ultra", "plus", "lite", "air", "mini", "compact", "slim", "light", "heavy",
+    "super", "hyper", "mega", "turbo", "smart", "auto", "manual", "digital", "analog", "dual",
+    "triple", "quad", "single", "double", "multi", "universal", "original", "genuine", "official",
+    "authentic", "premium", "luxury", "deluxe", "classic", "modern", "basic", "standard", "special",
+    "limited", "edition", "series", "version", "model", "type", "style", "design", "color",
+    "black", "white", "red", "blue", "green", "yellow", "pink", "purple", "brown", "gray", "grey",
+    "silver", "gold", "rose", "coral", "mint", "navy", "beige", "cream", "clear", "transparent",
+    "matte", "glossy", "soft", "hard", "smooth", "fresh", "pure", "natural", "organic", "gentle",
+    "daily", "night", "day", "deep", "rich", "extra", "strong", "fast", "quick", "easy", "safe",
+    "clean", "dry", "oily", "sensitive", "acne", "care", "skin", "face", "body", "hair", "lip",
+    "lips", "hand", "foot", "eye", "eyes", "baby", "kids", "men", "women", "unisex", "adult",
+    "home", "kitchen", "travel", "outdoor", "indoor", "portable", "foldable", "rechargeable",
+    "waterproof", "dustproof", "shockproof", "anti", "free", "zero", "sugar", "low", "high",
+    "full", "half", "long", "short", "wide", "narrow", "big", "small", "medium", "large",
+    "hotswap", "switch", "rgb", "led", "lcd", "oled", "ips", "fhd", "qhd", "uhd", "nvme", "pcie",
+    "ssd", "hdd", "ram", "rom", "cpu", "gpu", "vga", "core", "geforce", "radeon", "gddr", "ddr",
+    "wifi", "gps", "nfc", "anc", "enc", "tws", "usb", "hdmi", "vna", "ssvn", "global", "intl",
+    "odourless", "odorless", "unscented", "fragrance", "scent", "flavor", "vanilla", "chocolate",
+    "strawberry", "banana", "arabica", "robusta", "culi", "uji", "pocketable", "protection",
+    "smoothing", "blemish", "resurfacing", "micellar", "hardwire", "kit", "replacement", "pack",
+    "box", "bottle", "tube", "jar", "can", "tin", "pouch", "bag", "roll", "sheet", "pad", "pads",
+    "moussant", "sebiaclear", "portulaca", "beeswax", "hybrid", "camshield", "momentum",
+    "reaper", "aluminum", "monochrome", "bitex", "qmk", "via",
+}
+
+# Short Vietnamese modifier tokens that may appear between product type and brand name
+_POST_TYPE_MODIFIERS: Set[str] = {
+    "co", "khong", "day", "bluetooth", "chup", "tai", "nhet", "chong", "on", "nuoc", "nang",
+    "tao", "bot", "diu", "nhe", "duong", "am", "tri", "mun", "trang", "den", "laser", "mau",
+    "mini", "cam", "tay", "hoi", "the", "thao", "chay", "bo", "gio", "hat", "rang", "moc",
+    "tiet", "trung", "tuoi", "bot", "uong", "hanh", "trinh", "o", "to", "xe", "may", "kinh",
+    "am", "trong", "suot", "silicone", "da", "mem", "cung", "thay", "the", "van", "phong",
+    "khoa", "hoc", "sinh", "gaming", "thong", "minh", "tu", "dong", "lau", "nha", "gap", "gon",
+    "3", "4", "5", "4g", "5g", "2", "1", "fullface", "sieu", "cao", "cap", "moi", "chinh", "hang",
+    "nhap", "khau", "noi", "dia", "nhat", "han", "my", "phap", "duc", "uc", "anh", "thai",
+}
+
+_FOREIGN_BRAND_CUE_RE = re.compile(
+    r"(?:[fjwz]|(?:bl|br|cl|cr|dr|fl|fr|gl|gr|kl|kr|pl|pr|sc|sh|sk|sl|sm|sn|sp|sq|st|sv|sw|ck|ph|th|gh|rh|vr|rx|xs|zz|ll|ss|tt|pp|nn|mm|ee|oo|ae|eu|ou|au|ey|oy|ix|ex|ax|ox|yx))"
+)
+
+# Multi-pack / Combo / Bundle quantity patterns (ASCII normalized, applied after stripping free-gift tails)
+# Note: requires container noun for "cap" so Vietnamese "học sinh cấp 3" / "cấp 2" is NEVER confused with "cặp 2 chai"!
+_COMBO_PREFIX_RE = re.compile(
+    r"\b(?:combo|set|loc|thung|(?<!chay )(?<!dong )bo)\s+(\d{1,2})\b(?:\s+(?:chai|tuyp|lo|hop|tui|goi|lon|hu|binh|cay|thoi|chiec|cai|doi|cuon|mieng))?(?!\s*(?:ml|l|lit|g|gr|gam|kg|mg|gb|tb|mm|cm|w|kw|inch|v|hz|mah|pa|k|h|%))"
+)
+_CAP_PAIR_RE = re.compile(
+    r"\bcap\s+(\d{1,2})\s+(?:chai|tuyp|lo|hop|tui|goi|lon|hu|binh|cay|thoi|chiec|cai|doi|cuon|mieng)\b"
+)
+_UNIT_MULTI_RE = re.compile(
+    r"(?<!\d[.,])\b(\d{1,2})\s+(chai|tuyp|lo|hop|tui|goi|hu|binh|cay|thoi)\b(?!\s*(?:ml|l|lit|g|gr|gam|kg|mg|vien|mieng))"
+)
+_MULT_X_SPEC_RE = re.compile(
+    r"\b(\d{1,2})\s*x\s*\d+(?:[.,]\d+)?\s*(?:ml|l|lit|g|gr|gam|kg|vien|mieng)\b"
+)
+_STANDALONE_X_QTY_RE = re.compile(
+    r"(?:^|\s)x\s*(\d{1,2})\b(?!\s*(?:ml|l|lit|g|gr|gam|kg|mm|cm|inch|w|gb|tb))"
+)
+
+
+def _norm_edit_dist(a: str, b: str) -> float:
+    """Normalized Levenshtein edit distance in [0, 1] to prevent typo false-conflicts on zero-shot brands."""
+    if a == b:
+        return 0.0
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return 1.0
+    prev = list(range(lb + 1))
+    for i, ca in enumerate(a, start=1):
+        curr = [i] + [0] * lb
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            curr[j] = min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost)
+        prev = curr
+    return prev[lb] / float(max(la, lb))
+
+
+def _is_plausible_zeroshot_brand(tok_ascii: str, raw_tokens_case: Dict[str, str], from_brand_slot: bool = False) -> bool:
+    """Determine if a clean token looks like a genuine proper-noun / unseen brand entity rather than generic text."""
+    t = tok_ascii.strip().lower()
+    if len(t) < 2 or len(t) > 18:
+        return False
+    if t in _NON_BRAND_WORDS or t in IGNORE_CODE_PREFIXES:
+        return False
+    # Exclude pure numbers or model codes with digits (model codes are handled separately by model verifier)
+    if any(ch.isdigit() for ch in t):
+        return False
+    if not t.isalpha():
+        return False
+    orig = raw_tokens_case.get(t, t)
+    is_all_caps = len(orig) >= 2 and orig.isupper() and len(orig) <= 5
+    is_camel = any(c.isupper() for c in orig[1:]) and any(c.islower() for c in orig)
+    is_title = len(orig) >= 3 and orig[0].isupper() and orig[1:].islower()
+    has_foreign_cue = bool(_FOREIGN_BRAND_CUE_RE.search(t))
+
+    if is_all_caps and len(t) >= 2:
+        return True
+    if is_camel and len(t) >= 4:
+        return True
+    if from_brand_slot:
+        # In the exact brand slot right after product type (e.g., "Sữa rửa mặt SVR", "Son dưỡng Blistex", "Bàn phím cơ Aula")
+        if len(t) >= 3 and (has_foreign_cue or is_title or len(t) >= 4):
+            return True
+        return False
+    # Outside explicit brand slot (leading position), require stronger orthographic brand evidence
+    if len(t) >= 4 and (has_foreign_cue and (is_title or orig == t)):
+        return True
+    return False
+
+
+def _extract_zeroshot_brand_candidates(
+    raw_clause: str,
+    ascii_clause: str,
+    type_end_positions: List[int],
+) -> List[str]:
+    """Extract plausible unseen brand tokens structurally (post-product-type slot & leading proper entity)."""
+    # Build lowercase-ascii -> original-cased surface lookup from raw clause
+    raw_no_brackets = re.sub(r"\[[^\]]*\]", " ", raw_clause or "")
+    raw_tokens_case: Dict[str, str] = {}
+    for w in re.findall(r"[A-Za-z\u00C0-\u1EF9][A-Za-z0-9\u00C0-\u1EF9'&\-]*", raw_no_brackets):
+        w_clean = re.sub(r"[^a-z0-9]", "", strip_vn_diacritics(w).lower())
+        if w_clean and w_clean not in raw_tokens_case:
+            raw_tokens_case[w_clean] = re.sub(r"[^A-Za-z0-9]", "", strip_vn_diacritics(w))
+
+    cands: List[str] = []
+
+    # Slot 1: Immediately after detected product-type phrase (skipping up to 3 short Vietnamese modifiers)
+    for end_pos in type_end_positions[:2]:
+        tail = ascii_clause[end_pos:].strip()
+        tail_toks = re.findall(r"[a-z0-9]+", tail)[:6]
+        skipped = 0
+        for tok in tail_toks:
+            if tok in _POST_TYPE_MODIFIERS and skipped < 3:
+                skipped += 1
+                continue
+            if _is_plausible_zeroshot_brand(tok, raw_tokens_case, from_brand_slot=True):
+                if tok not in cands:
+                    cands.append(tok)
+            break
+
+    # Slot 2: Leading token in title (when title begins with brand name, e.g. "Blistex Medex Lip Balm")
+    lead_toks = re.findall(r"[a-z0-9]+", ascii_clause)[:2]
+    if lead_toks:
+        t0 = lead_toks[0]
+        if _is_plausible_zeroshot_brand(t0, raw_tokens_case, from_brand_slot=False):
+            if t0 not in cands:
+                cands.append(t0)
+
+    return cands[:2]
+
+
+def _extract_bundle_qty(s_no_gift: str) -> Optional[int]:
+    """Detect explicit multi-pack / combo / bundle quantities (>=2) without confusing volume/weight specs."""
+    # Remove promo phrases like "mua 2 tang 1" or "giam 20%"
+    s = re.sub(r"\bmua\s+\d+\s+tang\s+\d+\b", " ", s_no_gift)
+    qtys: List[int] = []
+    for pat in (_COMBO_PREFIX_RE, _CAP_PAIR_RE, _UNIT_MULTI_RE, _MULT_X_SPEC_RE, _STANDALONE_X_QTY_RE):
+        for m in pat.finditer(s):
+            try:
+                q = int(m.group(1))
+                if 2 <= q <= 50:
+                    qtys.append(q)
+            except (ValueError, IndexError):
+                continue
+    if not qtys:
+        return None
+    return max(qtys)
+
 
 def _clean_promo_for_attr(ascii_s: str) -> str:
     # Remove promo brackets except [Phan loai: ...] and [OCR: ...]
@@ -413,8 +628,12 @@ def _clean_promo_for_attr(ascii_s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
-    """Extract domain-agnostic structured attributes from product title (+ optional OCR text)."""
+def extract_text_attributes(
+    title: str,
+    ocr_text: str = "",
+    learned_brands: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Extract domain-agnostic structured attributes from product title (+ optional OCR text & learned brands)."""
     combined_raw = " ".join(x for x in [(title or "").strip(), (ocr_text or "").strip()] if x)
     s_raw = _norm(combined_raw)
     s_ascii_orig = _norm_ascii(combined_raw)
@@ -423,6 +642,7 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
             "empty": True,
             "brands": [],
             "brand_labels": {},
+            "zeroshot_brands": [],
             "types": [],
             "type_labels": {},
             "variants": [],
@@ -433,32 +653,25 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
             "colors": [],
             "color_labels": {},
             "specs": {},
+            "bundle_qty": None,
             "sizes": {},
             "models": {},
             "all_models": [],
             "accessory_head": "",
             "has_for_clause": False,
+            "clean_ascii": "",
         }
 
     s = _clean_promo_for_attr(s_ascii_orig)
     s_nodash = re.sub(r"[-/]+", " ", s)
     s_nodash = re.sub(r"\s+", " ", s_nodash).strip()
 
-    # 0. Brand Extraction (diacritic-invariant, excludes free-gift tails)
-    s_no_gift_early = re.sub(r"\b(?:tang kem|tang|kem theo|qua tang)\b.*$", " ", s_nodash).strip()
-    brands: List[str] = []
-    brand_labels: Dict[str, str] = {}
-    for bkey, blbl, bpats in BRAND_PATTERNS:
-        if any(re.search(p, s_no_gift_early) for p in bpats):
-            brands.append(bkey)
-            brand_labels[bkey] = blbl
-
-    # 1. Accessory / Replacement-Part Head Detection
+    # 1. Accessory / Replacement-Part Head Detection FIRST (so accessory brands don't leak from "dùng cho iPhone"!)
     # Strip trailing free-gift clauses ("tặng bao đàn", "tặng kèm ốp lưng", "tặng dây sạc") so gifts never flip main product -> accessory!
     s_no_gift = re.sub(r"\b(?:tang kem|tang|kem theo|qua tang)\b.*$", " ", s_nodash).strip()
     for_match = TARGET_FOR_CLAUSE_RE.search(s_no_gift)
     head_clause = s_no_gift[: for_match.start()].strip() if for_match else s_no_gift
-    # Restrict head search to leading 55% of title when no explicit "dùng cho/cho" clause is present
+    # Restrict head search to leading 60% of title when no explicit "dùng cho/cho" clause is present
     if not for_match:
         h_words = head_clause.split()
         head_check = " ".join(h_words[: max(4, int(len(h_words) * 0.60))])
@@ -470,14 +683,47 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
             accessory_head = lbl
             break
 
+    # Scope brand & primary-type extraction to head_clause when an accessory specifies a target device ("Ốp lưng Spigen cho iPhone 15")
+    brand_search_text = head_clause if (for_match and len(head_clause) >= 4 and accessory_head) else s_no_gift
+
+    # 0. Tier-1 Brand Extraction (Known Registry + Dynamic Learned Brands from LiveDataLake)
+    brands: List[str] = []
+    brand_labels: Dict[str, str] = {}
+    for bkey, blbl, bpats in BRAND_PATTERNS:
+        if any(re.search(p, brand_search_text) for p in bpats):
+            brands.append(bkey)
+            brand_labels[bkey] = blbl
+    if learned_brands:
+        for lb in sorted(learned_brands):
+            lb_norm = re.sub(r"[^a-z0-9]+", "", strip_vn_diacritics(lb).lower())
+            if len(lb_norm) >= 3 and lb_norm not in brand_labels and lb_norm not in _NON_BRAND_WORDS:
+                if re.search(rf"\b{re.escape(lb_norm)}\b", brand_search_text):
+                    brands.append(f"learned_{lb_norm}")
+                    brand_labels[f"learned_{lb_norm}"] = lb.strip().title()
+
     # 2. Primary Product Types (prefer head_clause if a "for/dùng cho" clause exists so "Hộp mực cho máy in" isn't typed as "Máy in"!)
-    type_search_text = head_clause if (for_match and len(head_clause) >= 4 and accessory_head) else s_no_gift
+    type_search_text = brand_search_text
     types: List[str] = []
     type_labels: Dict[str, str] = {}
+    type_end_positions: List[int] = []
     for key, label, pats in PRODUCT_TYPES:
-        if any(re.search(p, type_search_text) for p in pats):
+        earliest_m = None
+        for p in pats:
+            m_t = re.search(p, type_search_text)
+            if m_t and (earliest_m is None or m_t.start() < earliest_m.start()):
+                earliest_m = m_t
+        if earliest_m is not None:
             types.append(key)
             type_labels[key] = label
+            type_end_positions.append(earliest_m.end())
+
+    # Tier-2 Zero-Shot Contextual Brand Candidates (generalizes to unseen/niche brands outside static registry!)
+    raw_brand_clause = combined_raw
+    if for_match and accessory_head:
+        raw_for = re.search(r"\b(?:dùng cho|dung cho|dành cho|danh cho|thay thế cho|thay the cho|tương thích|cho máy|cho iphone|cho điện thoại|cho xiaomi|for)\b", raw_brand_clause, flags=re.IGNORECASE)
+        if raw_for and raw_for.start() >= 4:
+            raw_brand_clause = raw_brand_clause[: raw_for.start()]
+    zeroshot_brands = _extract_zeroshot_brand_candidates(raw_brand_clause, brand_search_text, type_end_positions)
 
     # Refine hierarchical subtypes so specific subtype doesn't overlap generic parent
     if ("lip_scrub" in types or "sleeping_mask" in types) and "lip_balm" in types:
@@ -613,11 +859,13 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
 
     var_tag_m = VARIANT_TAG_RE.search(title or "")
     variant_tag = _norm(var_tag_m.group(1)) if var_tag_m else ""
+    bundle_qty = _extract_bundle_qty(s_no_gift)
 
     return {
         "empty": False,
         "brands": brands,
         "brand_labels": brand_labels,
+        "zeroshot_brands": zeroshot_brands,
         "types": types,
         "type_labels": type_labels,
         "variants": variants,
@@ -628,12 +876,14 @@ def extract_text_attributes(title: str, ocr_text: str = "") -> Dict[str, Any]:
         "colors": colors,
         "color_labels": color_labels,
         "specs": {k: (lbl, sorted(vs)) for k, (lbl, vs) in specs.items()},
+        "bundle_qty": bundle_qty,
         "sizes": {k: sorted(vs) for k, vs in sizes.items()},
         "models": {k: sorted(vs) for k, vs in models.items()},
         "all_models": all_models,
         "accessory_head": accessory_head,
         "has_for_clause": bool(for_match),
         "word_count": len(s_nodash.split()),
+        "clean_ascii": brand_search_text,
     }
 
 
@@ -759,8 +1009,9 @@ def verify_sku_consistency(
     variants_b: Optional[List[str]] = None,
     ocr_a: str = "",
     ocr_b: str = "",
+    learned_brands: Optional[Set[str]] = None,
 ) -> Dict[str, Any]:
-    """Domain-agnostic fine-grained SKU consistency & conflict verifier (with optional OCR fusion)."""
+    """Domain-agnostic fine-grained SKU consistency & conflict verifier (with OCR + Zero-Shot Brand + Combo reasoning)."""
     matched_variant: Optional[Dict[str, str]] = None
     eff_title_a = title_a
     eff_title_b = title_b
@@ -776,8 +1027,8 @@ def verify_sku_consistency(
             matched_variant = {"side": "B", **mv}
             eff_title_b = f"{title_b} [Phân loại: {mv['variant']}]"
 
-    aa = extract_text_attributes(eff_title_a, ocr_text=ocr_a)
-    ab = extract_text_attributes(eff_title_b, ocr_text=ocr_b)
+    aa = extract_text_attributes(eff_title_a, ocr_text=ocr_a, learned_brands=learned_brands)
+    ab = extract_text_attributes(eff_title_b, ocr_text=ocr_b, learned_brands=learned_brands)
 
     conflicts: List[Dict[str, str]] = []
     matches: List[str] = []
@@ -786,8 +1037,9 @@ def verify_sku_consistency(
         matches.append(f"Khớp phân loại con (phía {matched_variant['side']}): {matched_variant['variant']}")
 
     if not aa["empty"] and not ab["empty"]:
-        # -1. Brand Contradiction (e.g., Mediheal != Carmex != Omi Menturm != Vaseline)
+        # -1. Brand Contradiction (Tier-1 Registry/Learned + Tier-2 Zero-Shot Open-Vocabulary Brand Reasoning!)
         set_ba, set_bb = set(aa.get("brands", [])), set(ab.get("brands", []))
+        brand_conflict_found = False
         if set_ba and set_bb and not (set_ba & set_bb):
             lbl_a = " / ".join(aa["brand_labels"][k] for k in aa["brands"][:2])
             lbl_b = " / ".join(ab["brand_labels"][k] for k in ab["brands"][:2])
@@ -798,9 +1050,73 @@ def verify_sku_consistency(
                 "detail": f"A: {lbl_a} ≠ B: {lbl_b}",
             })
             penalty = max(penalty, 0.90)
+            brand_conflict_found = True
         elif set_ba and set_bb and (set_ba & set_bb):
             bk = next(iter(set_ba & set_bb))
             matches.append(f"Cùng thương hiệu: {aa['brand_labels'][bk]}")
+        else:
+            # Tier-2 Zero-Shot Open-Vocabulary Brand Check (catches unseen brands like SVR vs Isis Pharma,
+            # Klairs vs Caryophy, Blistex vs Burt's Bees, Spigen vs Nillkin without hardcoding!)
+            z_a = aa.get("zeroshot_brands", [])
+            z_b = ab.get("zeroshot_brands", [])
+            txt_a = aa.get("clean_ascii", "")
+            txt_b = ab.get("clean_ascii", "")
+            toks_a = set(re.findall(r"[a-z0-9]+", txt_a))
+            toks_b = set(re.findall(r"[a-z0-9]+", txt_b))
+
+            def _absent_in(cand: str, target_toks: Set[str], target_txt: str) -> bool:
+                if cand in target_toks or cand in target_txt:
+                    return False
+                # Typo tolerance: do not treat near-identical spellings (e.g. blistex vs blistexx) as absent
+                for tk in target_toks:
+                    if len(tk) >= 3 and _norm_edit_dist(cand, tk) <= 0.30:
+                        return False
+                return True
+
+            # Case 2A: Asymmetric Known Brand vs Unseen Zero-Shot Brand (e.g., Klairs vs Caryophy)
+            if set_ba and (not set_bb) and z_b:
+                lbl_a = aa["brand_labels"][aa["brands"][0]]
+                ub = next((c for c in z_b if _absent_in(c, toks_a, txt_a)), None)
+                if ub and _absent_in(re.sub(r"[^a-z0-9]", "", lbl_a.lower()), toks_b, txt_b):
+                    conflicts.append({
+                        "code": "brand_mismatch_zeroshot",
+                        "severity": "high",
+                        "title": "Khác thương hiệu (Zero-Shot Entity)",
+                        "detail": f"A: {lbl_a} ≠ B: {ub.upper() if len(ub) <= 3 else ub.title()}",
+                    })
+                    penalty = max(penalty, 0.85)
+                    brand_conflict_found = True
+            elif set_bb and (not set_ba) and z_a:
+                lbl_b = ab["brand_labels"][ab["brands"][0]]
+                ua = next((c for c in z_a if _absent_in(c, toks_b, txt_b)), None)
+                if ua and _absent_in(re.sub(r"[^a-z0-9]", "", lbl_b.lower()), toks_a, txt_a):
+                    conflicts.append({
+                        "code": "brand_mismatch_zeroshot",
+                        "severity": "high",
+                        "title": "Khác thương hiệu (Zero-Shot Entity)",
+                        "detail": f"A: {ua.upper() if len(ua) <= 3 else ua.title()} ≠ B: {lbl_b}",
+                    })
+                    penalty = max(penalty, 0.85)
+                    brand_conflict_found = True
+            # Case 2B: Both sides carry unseen Zero-Shot Brands (e.g., SVR vs Isis, Blistex vs Burt, Spigen vs Nillkin)
+            elif (not set_ba) and (not set_bb) and z_a and z_b:
+                shared_z = set(z_a) & set(z_b)
+                if shared_z:
+                    zb = next(iter(shared_z))
+                    matches.append(f"Cùng thương hiệu (Zero-Shot): {zb.upper() if len(zb) <= 3 else zb.title()}")
+                else:
+                    ua = next((c for c in z_a if _absent_in(c, toks_b, txt_b)), None)
+                    ub = next((c for c in z_b if _absent_in(c, toks_a, txt_a)), None)
+                    if ua and ub and _norm_edit_dist(ua, ub) > 0.30:
+                        conflicts.append({
+                            "code": "brand_mismatch_zeroshot",
+                            "severity": "high",
+                            "title": "Khác thương hiệu (Zero-Shot Entity)",
+                            "detail": f"A: {ua.upper() if len(ua) <= 3 else ua.title()} ≠ B: {ub.upper() if len(ub) <= 3 else ub.title()}",
+                        })
+                        penalty = max(penalty, 0.84)
+                        brand_conflict_found = True
+        _ = brand_conflict_found
 
         # 0. Accessory / Replacement Part vs Main Product Asymmetry (cross-domain!)
         acc_a, acc_b = aa["accessory_head"], ab["accessory_head"]
@@ -900,6 +1216,31 @@ def verify_sku_consistency(
             else:
                 unit = sk.split("_")[-1].upper()
                 matches.append(f"Cùng {lbl.lower()}: {', '.join(f'{v:g}' for v in vals_a)} {unit}")
+
+        # 3a. Combo / Multi-Pack vs Single Unit Contradiction (e.g. "Combo 2 chai CeraVe 473ml" != "1 chai CeraVe 473ml")
+        bqa = aa.get("bundle_qty")
+        bqb = ab.get("bundle_qty")
+        has_pack_a = "pack_count" in aa["specs"]
+        has_pack_b = "pack_count" in ab["specs"]
+        if bqa is not None and bqb is not None and bqa != bqb:
+            conflicts.append({
+                "code": "combo_quantity",
+                "severity": "high",
+                "title": "Khác số lượng Combo / Bộ sản phẩm",
+                "detail": f"A: Bộ {bqa} ≠ B: Bộ {bqb}",
+            })
+            penalty = max(penalty, 0.85)
+        elif (bqa is not None) != (bqb is not None) and (not has_pack_a) and (not has_pack_b):
+            if aa["word_count"] >= 3 and ab["word_count"] >= 3:
+                conflicts.append({
+                    "code": "combo_vs_single",
+                    "severity": "high",
+                    "title": "Khác quy cách Combo nhiều sản phẩm vs Mua lẻ",
+                    "detail": f"A: {'Combo/Bộ ' + str(bqa) if bqa else 'Lẻ 1 sản phẩm'} ≠ B: {'Combo/Bộ ' + str(bqb) if bqb else 'Lẻ 1 sản phẩm'}",
+                })
+                penalty = max(penalty, 0.84)
+        elif bqa is not None and bqb is not None and bqa == bqb:
+            matches.append(f"Cùng quy cách Combo/Bộ: {bqa} sản phẩm")
 
         # 3b. Shoe & Apparel Size Contradiction
         for sz_k, sz_lbl in [("size_shoe", "cỡ giày"), ("size_apparel", "kích cỡ áo/mũ")]:
@@ -1001,7 +1342,14 @@ def verify_sku_consistency(
                 f"Phát hiện chênh lệch mảng màu {band_labels[strongest_band]} trên bao bì "
                 f"(A: {va_best*100:.1f}% vs B: {vb_best*100:.1f}%)"
             )
-            if conflicts or (cos_txt is not None and cos_txt < 0.55 and not aa["empty"] and not ab["empty"]):
+            both_titles_present = bool((title_a or "").strip()) and bool((title_b or "").strip())
+            if conflicts or (
+                both_titles_present
+                and cos_txt is not None
+                and 0.01 < cos_txt < 0.55
+                and not aa["empty"]
+                and not ab["empty"]
+            ):
                 conflicts.append({
                     "code": "packaging_color",
                     "severity": "medium",

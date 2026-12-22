@@ -15,6 +15,7 @@ lightweight no-op.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sqlite3
@@ -22,7 +23,7 @@ import tempfile
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 
 def _load_local_cloud_env() -> None:
@@ -44,8 +45,53 @@ def _load_local_cloud_env() -> None:
         pass
 
 
+def _merge_clips_json_files(local_path: Path, remote_path: Path) -> int:
+    """Losslessly merge remote clips.json into local clips.json without overwriting local-only entries."""
+    try:
+        remote_items = json.loads(remote_path.read_text(encoding="utf-8"))
+        if not isinstance(remote_items, list):
+            return 0
+    except Exception:
+        return 0
+
+    local_items = []
+    if local_path.exists():
+        try:
+            loaded = json.loads(local_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                local_items = loaded
+        except Exception:
+            local_items = []
+
+    seen_ids = {str(c.get("id") or "") for c in local_items if c.get("id")}
+    seen_keys = {
+        (str(c.get("title") or "").strip().lower(), str(c.get("page_url") or "").strip())
+        for c in local_items
+    }
+    added = 0
+    for item in remote_items:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("id") or "")
+        key = (str(item.get("title") or "").strip().lower(), str(item.get("page_url") or "").strip())
+        if (cid and cid in seen_ids) or key in seen_keys:
+            continue
+        local_items.append(item)
+        if cid:
+            seen_ids.add(cid)
+        seen_keys.add(key)
+        added += 1
+
+    if added > 0 or not local_path.exists():
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_f = local_path.with_suffix(".json.tmp")
+        tmp_f.write_text(json.dumps(local_items, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp_f, local_path)
+    return added
+
+
 class CloudStateSync:
-    """Automatic debounced state sync between local disk and a private HF Dataset."""
+    """Automatic debounced Pull-Merge-Push state sync between local disk and a private HF Dataset."""
 
     def __init__(
         self,
@@ -54,12 +100,14 @@ class CloudStateSync:
         versions_dir: Path,
         clips_json_path: Path,
         debounce_sec: Optional[float] = None,
+        on_remote_merged: Optional[Callable[[], None]] = None,
     ) -> None:
         _load_local_cloud_env()
         self.lake_db_path = Path(lake_db_path)
         self.live_ckpt_path = Path(live_ckpt_path)
         self.versions_dir = Path(versions_dir)
         self.clips_json_path = Path(clips_json_path)
+        self.on_remote_merged = on_remote_merged
 
         self.token = (os.environ.get("HF_TOKEN") or "").strip()
         self.repo_id = (os.environ.get("HF_STATE_REPO") or "").strip()
@@ -137,14 +185,15 @@ class CloudStateSync:
                 remote_ckpt = tmp_path / "M8_NAM_PM_v2_live.pt"
                 if remote_ckpt.exists() and remote_ckpt.stat().st_size > 0:
                     self.live_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(remote_ckpt, self.live_ckpt_path)
-                    restored_any = True
+                    if not self.live_ckpt_path.exists() or remote_ckpt.stat().st_mtime >= self.live_ckpt_path.stat().st_mtime:
+                        shutil.copy2(remote_ckpt, self.live_ckpt_path)
+                        restored_any = True
 
                 remote_clips = tmp_path / "clips.json"
                 if remote_clips.exists() and remote_clips.stat().st_size > 0:
-                    self.clips_json_path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(remote_clips, self.clips_json_path)
-                    restored_any = True
+                    added_clips = _merge_clips_json_files(self.clips_json_path, remote_clips)
+                    if added_clips > 0 or not self.clips_json_path.exists():
+                        restored_any = True
 
                 remote_vers = tmp_path / "versions"
                 if remote_vers.exists() and remote_vers.is_dir():
@@ -185,13 +234,52 @@ class CloudStateSync:
             self._timer = None
         self.sync_now(reason=reason)
 
+    def _pull_merge_remote_lake(self) -> int:
+        """Pull remote lake.db before upload and losslessly merge into local lake.db so parallel devices never clobber each other."""
+        if not self.enabled or not self.lake_db_path.exists():
+            return 0
+        try:
+            from huggingface_hub import hf_hub_download
+
+            with tempfile.TemporaryDirectory(prefix="nampm_hf_premerge_") as pre_tmp:
+                remote_file = hf_hub_download(
+                    repo_id=self.repo_id,
+                    repo_type="dataset",
+                    filename="lake.db",
+                    token=self.token,
+                    local_dir=pre_tmp,
+                )
+                rpath = Path(remote_file)
+                if rpath.exists() and rpath.stat().st_size > 0:
+                    from src.continual_learning import LiveDataLake
+
+                    lake_tmp = LiveDataLake(
+                        lake_dir=self.lake_db_path.parent,
+                        versions_dir=self.versions_dir,
+                    )
+                    info = lake_tmp.merge_from_sqlite_bytes(rpath.read_bytes())
+                    merged_cnt = int(info.get("items_added", 0)) + int(info.get("pairs_added", 0)) + int(info.get("pairs_updated", 0))
+                    if merged_cnt > 0 and self.on_remote_merged is not None:
+                        try:
+                            self.on_remote_merged()
+                        except Exception:
+                            pass
+                    return merged_cnt
+        except Exception:
+            # Remote lake.db may not exist yet on first sync, or network momentarily flaky — proceed safely
+            return 0
+        return 0
+
     def sync_now(self, reason: str = "manual") -> bool:
-        """Atomically snapshot SQLite + promoted checkpoint and upload in 1 commit."""
+        """Pull-merge remote SQLite (lossless multi-device safety), then atomically snapshot & upload in 1 commit."""
         if not self.enabled:
             return False
         if not self._lock.acquire(blocking=False):
             return False
         try:
+            # Lossless Pull -> Merge before Push prevents last-write-wins overwrites across devices!
+            self._pull_merge_remote_lake()
+
             with tempfile.TemporaryDirectory(prefix="nampm_hf_upload_") as tmp:
                 stage = Path(tmp)
                 files_staged = 0
